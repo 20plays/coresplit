@@ -167,7 +167,7 @@ def _build_app():
             self._quitting = False
             self.engine = eng.Engine(config, on_snapshot=self.snapshot.emit,
                                      on_log=self.log.emit, on_guard=self._guard_wanted.emit)
-            self.guard = guard.FocusGuard(self.engine.should_block, eng.RUNTIME_DIR)
+            self.guard = guard.create(self.engine.should_block, eng.RUNTIME_DIR)
             self._guard_wanted.connect(self.guard.set_active)
             self.quit_requested.connect(self.quit)
             self.server = IpcServer(self.handle)

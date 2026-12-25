@@ -97,7 +97,7 @@ DEFAULT_EMULATORS = [
 
 # In the frame/audio path: these belong on the game CCD, not parked on the test CCD.
 DEFAULT_PROTECTED = [
-    "kwin_wayland", "kwin_wayland_wrapper", "kwin_x11", "Xwayland",
+    "kwin_wayland", "kwin_wayland_wrapper", "kwin_x11", "vela-compositor", "Xwayland",
     "pipewire", "pipewire-pulse", "wireplumber",
     "gamemoded", "gamescope", "gamescopereaper", "mangohud",
 ]
@@ -137,6 +137,8 @@ DEFAULT_FLOATING = [
     "kdeconnectd", "gmenudbusmenuproxy", "xembedsniproxy", "at-spi-bus-launcher",
     "at-spi2-registryd", "klauncher", "upowerd", "xwaylandvideobridge",
     "kscreen_backend_launcher", "kio_http_cache_cleaner",
+    "vela-supervise", "vela-shell", "vela-lock", "vela-polkit-agent", "vela-polkit-prompt",
+    "vela-bluetooth", "vela-brightness", "vela-login-watch",
 ]
 
 DEFAULT_CONFIG = {

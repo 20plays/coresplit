@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Focus guard: stops agent windows from stealing focus while a game runs.
 
+This is the one for KDE Plasma 6; Vela has its own in vela.py. Everywhere else
+the guard reports itself unavailable and the rest of CoreSplit works as usual.
+
 A small KWin script is loaded when a game starts being protected and unloaded
 when it ends, so nothing is left in the compositor or in kwinrc in between.
 Whenever a window gets focus, the script asks CoreSplit over D-Bus whether that
@@ -9,9 +12,6 @@ it was, which need not be the game: if you are in the browser, you stay there.
 
 Asking at that moment is what makes it work for a browser that a test opened a
 second ago. A list published in advance would not have it yet.
-
-Needs KDE Plasma 6. Everywhere else the guard reports itself unavailable and
-the rest of CoreSplit works as usual.
 """
 
 from __future__ import annotations
@@ -28,6 +28,8 @@ from PySide6.QtDBus import (
     QDBusMessage,
     QDBusServiceWatcher,
 )
+
+import vela
 
 SCRIPT_ID = "coresplit-focus-guard"
 SERVICE = "io.github.coresplit"
@@ -120,7 +122,7 @@ class _Answerer(QObject):
             return False
 
 
-class FocusGuard(QObject):
+class KWinGuard(QObject):
     """Lives on the Qt main thread; the engine reaches it through signals."""
 
     def __init__(self, should_block, script_dir: Path):
@@ -188,6 +190,13 @@ class FocusGuard(QObject):
         if self._call("loadScript", str(self._script), SCRIPT_ID) is None:
             return False
         return self._call("start") is not None
+
+
+def create(should_block, script_dir: Path):
+    """The guard that fits this desktop."""
+    if vela.find_session():
+        return vela.VelaGuard(should_block)
+    return KWinGuard(should_block, script_dir)
 
 
 def remove_legacy_script():

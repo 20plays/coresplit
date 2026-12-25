@@ -28,9 +28,10 @@ CoreSplit notices when a game starts and picks one of these for you:
 
 The **focus guard** stops agent windows from taking your mouse and keyboard
 while you play, including the browser that a test run just opened. Focus goes
-back to wherever it was. If you really want a blocked window, pick it twice
-within three seconds. Browsers, chats and terminals are left alone; code editors
-such as VS Code and Cursor count as agents, because that is where agents run.
+back to wherever it was. If you really want a blocked window, pick it from the
+taskbar or with Alt+Tab (on KDE, twice within three seconds). Browsers, chats
+and terminals are left alone; code editors such as VS Code and Cursor count as
+agents, because that is where agents run.
 
 A slider sets how many cores each side gets. The starting point follows your
 CPU:
@@ -46,7 +47,7 @@ CPU:
 ## Install
 
 Needs Linux, Python 3.10 or newer, and PySide6. The focus guard needs KDE
-Plasma 6; everything else works on any desktop.
+Plasma 6 or [Vela](https://velade.org); everything else works on any desktop.
 
 ```bash
 git clone https://github.com/20plays/coresplit.git
@@ -119,9 +120,16 @@ touch other users' or system processes at all.
 Cores are grouped by shared L3 cache instead of by number, so the odd layout of
 these chips (cores 0-5 plus 12-17 on one half) comes out right.
 
-The focus guard is a small KWin script that is loaded only while a game runs.
-When a window gets focus, it asks CoreSplit whether that window belongs to an
-agent.
+On KDE, the focus guard is a small KWin script that is loaded only while a game
+runs. When a window gets focus, it asks CoreSplit whether that window belongs to
+an agent.
+
+On Vela, CoreSplit follows the windows the way the taskbar does. Vela itself
+stops programs from raising windows that are already open, so only new ones are
+checked. It doesn't tell which program a window belongs to, so CoreSplit goes by
+the window's name and by who is connected to the display. When you and an agent
+have the same browser open, a new window that appears in the middle of a game is
+taken for the agent's.
 
 ## Development
 
@@ -136,7 +144,7 @@ The tests pin a few processes of their own, never yours.
 | `src/detect.py` | finds games |
 | `src/engine.py` | CPU layout, deciding who goes where, doing and undoing it |
 | `src/priority.py` | nice, disk priority, systemd weights |
-| `src/guard.py` | focus guard |
+| `src/guard.py`, `src/vela.py` | focus guard for KDE and for Vela |
 | `src/ui.py`, `src/theme.py` | window and tray |
 | `src/coresplit.py` | command line, control socket, startup |
 

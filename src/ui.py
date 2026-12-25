@@ -1903,7 +1903,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_guard_hint(self):
         """Only speaks up when the guard is on but cannot work here."""
-        self.guard_hint.setText("The focus guard needs KDE Plasma 6, which is not running here.")
+        self.guard_hint.setText("The focus guard needs KDE Plasma 6 or Vela, and neither is running here.")
         self.guard_hint.setVisible(bool(self.cfg["focus_guard"]) and not self.app.guard.available())
 
     def _autostart_toggled(self, checked):
