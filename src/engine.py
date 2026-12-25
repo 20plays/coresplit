@@ -634,6 +634,33 @@ class Scanner:
         return procs
 
 
+class CoreLoads:
+    """How busy each CPU was since the last look, in percent."""
+
+    def __init__(self, path="/proc/stat"):
+        self._path = path
+        self._last: dict[int, tuple[int, int]] = {}
+
+    def sample(self) -> dict[int, float]:
+        now, loads = {}, {}
+        for line in _read_text(self._path).splitlines():
+            name, _, rest = line.partition(" ")
+            if not name.startswith("cpu") or not name[3:].isdigit():
+                continue
+            # user nice system idle iowait irq softirq steal; the guest columns
+            # after these are already part of user.
+            ticks = [int(part) for part in rest.split()[:8]]
+            cpu, total, idle = int(name[3:]), sum(ticks), sum(ticks[3:5])
+            now[cpu] = (total, idle)
+            before = self._last.get(cpu)
+            if before and total > before[0]:
+                passed = total - before[0]
+                busy = passed - (idle - before[1])
+                loads[cpu] = max(0.0, min(100.0, 100.0 * busy / passed))
+        self._last = now
+        return loads
+
+
 # --------------------------------------------------------------------------- #
 # affinity
 # --------------------------------------------------------------------------- #

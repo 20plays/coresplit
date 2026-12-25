@@ -42,8 +42,8 @@ stop_running() {
 
 # Only what this script put there, so nothing else can get caught up in it.
 remove_app_files() {
-    rm -f "$APP_DIR"/*.py "$APP_DIR"/assets/*.svg "$APP_DIR"/__pycache__/*.pyc
-    rmdir "$APP_DIR/assets" "$APP_DIR/__pycache__" "$APP_DIR" 2>/dev/null || true
+    rm -f "$APP_DIR"/*.py "$APP_DIR"/assets/*.svg "$APP_DIR"/assets/fonts/{*.ttf,OFL.txt} "$APP_DIR"/__pycache__/*.pyc
+    rmdir "$APP_DIR/assets/fonts" "$APP_DIR/assets" "$APP_DIR/__pycache__" "$APP_DIR" 2>/dev/null || true
 }
 
 uninstall() {
@@ -98,9 +98,10 @@ stop_running
 
 # Clear out the old version first, so files dropped in an update do not linger.
 remove_app_files
-mkdir -p "$APP_DIR/assets" "$(dirname "$LAUNCHER")" "$(dirname "$MENU_ENTRY")" "$(dirname "$ICON")"
+mkdir -p "$APP_DIR/assets/fonts" "$(dirname "$LAUNCHER")" "$(dirname "$MENU_ENTRY")" "$(dirname "$ICON")"
 install -m 0644 "$SRC_DIR"/*.py "$APP_DIR/"
 install -m 0644 "$SRC_DIR"/assets/*.svg "$APP_DIR/assets/"
+install -m 0644 "$SRC_DIR"/assets/fonts/{*.ttf,OFL.txt} "$APP_DIR/assets/fonts/"
 install -m 0644 "$SRC_DIR/assets/coresplit.svg" "$ICON"
 say "Application: $APP_DIR"
 

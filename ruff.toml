@@ -9,7 +9,7 @@ ignore = [
 ]
 
 [lint.isort]
-known-first-party = ["coresplit", "detect", "engine", "guard", "priority", "support", "theme", "ui"]
+known-first-party = ["coresplit", "detect", "engine", "guard", "priority", "stage", "support", "theme", "ui"]
 
 [lint.per-file-ignores]
 "src/theme.py" = ["E501"]  # the stylesheet reads best with one rule per line

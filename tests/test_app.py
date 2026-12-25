@@ -14,7 +14,8 @@ from support import SRC, eng, ryzen_9900x, wait_for
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QFontInfo, QKeyEvent, QMouseEvent
 except ImportError:
     Qt = None
 
@@ -132,11 +133,88 @@ class Window(unittest.TestCase):
         self.assertEqual(self.shown(), ["cargo"])
         self.window.filter.setText("")
 
-    def test_slider_changes_the_split(self):
-        self.window._slider_changed(8)
+    # By hand rather than with QtTest, which some distributions package apart.
+    def mouse(self, kind, point):
+        stage = self.window.stage
+        held = Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton
+        button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
+        self.qt.sendEvent(stage, QMouseEvent(kind, point, stage.mapToGlobal(point), button, held, Qt.NoModifier))
+
+    def key(self, key):
+        self.qt.sendEvent(self.window.stage, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
+
+    def drag(self, cores, release=True):
+        """Pull the divider until the game has `cores` cores, as a hand would."""
+        stage = self.window.stage
+        rects = stage._bars()
+        y = rects[0][1].center().y()
+        start, end = (QPointF(stage._edge(rects, n), y) for n in (stage.game_cores(), cores))
+        self.mouse(QEvent.MouseButtonPress, start)
+        for step in range(1, 6):
+            self.mouse(QEvent.MouseMove, start + (end - start) * step / 5)
+        if release:
+            self.mouse(QEvent.MouseButtonRelease, end)
+
+    def test_dragging_the_divider_changes_the_split(self):
+        self.window._show_page(0)
+        self.snapshot()
+        self.drag(8)
         self.assertEqual(self.app.cfg["game_cpus"], "0-7,12-19")
-        self.window._slider_changed(6)
+        self.assertEqual(self.app.cfg["test_cpus"], "8-11,20-23")
+        self.assertEqual(self.window.game_cpus.text(), "0-7,12-19", "Settings follows")
+        self.key(Qt.Key_Left)
+        self.assertEqual(self.window.stage.game_cores(), 7)
+        self.drag(6)
         self.assertEqual(self.app.cfg["test_cpus"], "6-11,18-23")
+
+    def test_a_drag_in_progress_changes_nothing_yet(self):
+        self.window._show_page(0)
+        self.snapshot()
+        self.drag(9, release=False)
+        self.snapshot()  # a poll lands mid-drag
+        self.assertEqual(self.window.stage.game_cores(), 9)
+        self.assertEqual(self.app.cfg["game_cpus"], "0-5,12-17")
+        self.key(Qt.Key_Escape)
+        self.assertEqual(self.window.stage.game_cores(), 6)
+
+    def test_clicking_a_core_moves_nothing(self):
+        self.window._show_page(0)
+        self.snapshot()
+        point = self.window.stage._bars()[10][1].center()
+        self.mouse(QEvent.MouseButtonPress, point)
+        self.mouse(QEvent.MouseButtonRelease, point)
+        self.assertEqual(self.app.cfg["game_cpus"], "0-5,12-17")
+
+    def test_bars_show_the_load_of_their_core(self):
+        stage = self.window.stage
+        with unittest.mock.patch.object(stage, "_read_loads", lambda: {**dict.fromkeys(range(24), 10.0), 3: 90.0}):
+            stage.sample()
+        self.assertEqual(stage._target[(3, 15)], 50.0, "the average of its two threads")
+        self.assertEqual(stage._target[(4, 16)], 10.0)
+
+    def test_nothing_is_read_while_hidden(self):
+        self.window._show_page(0)
+        self.assertTrue(self.window.stage._samples.isActive())
+        self.window._show_page(1)
+        self.assertFalse(self.window.stage._samples.isActive())
+
+    def test_every_page_fits_the_smallest_window(self):
+        self.window.resize(self.window.minimumSize())
+        try:
+            for index in range(3):
+                self.window._show_page(index)
+                self.qt.processEvents()
+                page = self.window.stack.widget(index)
+                room = page.viewport().width() if index != 1 else page.width()
+                content = page.widget() if index != 1 else page
+                self.assertLessEqual(content.minimumSizeHint().width(), room)
+        finally:
+            self.window.resize(1120, 800)
+
+    def test_the_font_comes_along(self):
+        import theme
+        self.assertTrue(QFontInfo(theme.font(11)).family().startswith(theme.SANS))
+        self.assertTrue(QFontInfo(theme.display(30)).family().startswith(theme.DISPLAY))
 
     def test_dismissing_and_marking_games(self):
         self.window._show_page(0)

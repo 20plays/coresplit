@@ -33,8 +33,9 @@ taskbar or with Alt+Tab (on KDE, twice within three seconds). Browsers, chats
 and terminals are left alone; code editors such as VS Code and Cursor count as
 agents, because that is where agents run.
 
-A slider sets how many cores each side gets. The starting point follows your
-CPU:
+The window shows every core live, amber for the game and blue for everything
+else. Drag the divider between them to change how many cores each side gets. The
+starting point follows your CPU:
 
 - **Two or more caches** (Ryzen 9): the game gets one cache to itself. On X3D
   chips it is the big one. Giving the game more cores than that makes it reach
@@ -146,8 +147,10 @@ The tests pin a few processes of their own, never yours.
 | `src/priority.py` | nice, disk priority, systemd weights |
 | `src/guard.py`, `src/vela.py` | focus guard for KDE and for Vela |
 | `src/ui.py`, `src/theme.py` | window and tray |
+| `src/stage.py` | the live core bars and the divider |
 | `src/coresplit.py` | command line, control socket, startup |
 
 ## License
 
-MIT
+MIT. The font is a cut-down [Archivo](https://github.com/Omnibus-Type/Archivo),
+under the SIL Open Font License (`src/assets/fonts/OFL.txt`).
