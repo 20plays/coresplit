@@ -1,0 +1,15 @@
+line-length = 120
+target-version = "py310"
+
+[lint]
+select = ["E", "F", "W", "B", "I", "UP"]
+ignore = [
+    "E402",  # modules are imported after the source folder joins sys.path
+    "E731",
+]
+
+[lint.isort]
+known-first-party = ["coresplit", "detect", "engine", "guard", "priority", "support", "theme", "ui"]
+
+[lint.per-file-ignores]
+"src/theme.py" = ["E501"]  # the stylesheet reads best with one rule per line

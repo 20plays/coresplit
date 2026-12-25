@@ -11,43 +11,69 @@ Everything visual is custom painted where the stock widget look would show.
 from __future__ import annotations
 
 import html
+import os
 import re
+import threading
 import time
 from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QEasingCurve, QModelIndex, QObject, QPointF, QRectF, QSize,
-    Qt, QTimer, QVariantAnimation, Signal,
+    QAbstractTableModel,
+    QEasingCurve,
+    QModelIndex,
+    QObject,
+    QPointF,
+    QRectF,
+    QSortFilterProxyModel,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
 )
 from PySide6.QtGui import (
-    QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon,
-    QLinearGradient, QPainter, QPainterPath, QPen, QBrush,
+    QAction,
+    QActionGroup,
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox,
-    QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStackedLayout,
-    QStackedWidget, QStyle, QStyledItemDelegate, QSystemTrayIcon, QTableView,
-    QTextEdit, QVBoxLayout, QWidget,
+    QAbstractItemView,
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedLayout,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QSystemTrayIcon,
+    QTableView,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 import engine as eng
 import theme as th
-
-
-# --------------------------------------------------------------------------- #
-# bridge: engine thread -> Qt main thread
-# --------------------------------------------------------------------------- #
-
-class Bridge(QObject):
-    snapshot = Signal(dict)
-    log = Signal(str)
-    notice = Signal(str, str)
-    # Raised from the IPC thread; connected to the window with a queued
-    # connection so the GUI call actually lands on the main thread.
-    show_requested = Signal()
-
 
 # --------------------------------------------------------------------------- #
 # small helpers
@@ -90,6 +116,7 @@ class Switch(QWidget):
         super().__init__()
         self.setFixedSize(42, 24)
         self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
         self._checked = False
         self._pos = 0.0
         self._anim = QVariantAnimation(self)
@@ -146,6 +173,8 @@ class Switch(QWidget):
         else:
             fill = th.q(th.SURFACE_3)
             border = th.LINE_C
+        if self.hasFocus():
+            border = th.TEXT_C
         painter.setPen(QPen(border, 1))
         painter.setBrush(fill)
         painter.drawRoundedRect(track.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
@@ -222,12 +251,12 @@ class ModeSelector(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         track = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QPen(th.LINE_C, 1))
+        painter.setPen(QPen(th.q("#4a5466") if self.hasFocus() else th.LINE_C, 1))
         painter.setBrush(th.q(th.SURFACE))
         painter.drawRoundedRect(track, 22, 22)
 
         key = self.mode()
-        accent = {"off": th.q("#262d3a"), "boost": th.tint(th.AMBER_C, 45),
+        accent = {"off": th.q("#262d3a"), "boost": th.q(th.AMBER_TEXT),
                   "smart": th.BLUE_C, "hard": th.AMBER_C}[key]
         if self._busy:
             accent = th.mix(accent, th.q(th.INK), 0.45)
@@ -413,7 +442,8 @@ class SplitSlider(QWidget):
         painter.setPen(QPen(th.mix(th.TEXT_3_C, th.AMBER_C, 0.55)))
         painter.drawText(QRectF(0, 0, track.left() + 40, 16), int(Qt.AlignLeft | Qt.AlignVCenter), "Game")
         painter.setPen(QPen(th.mix(th.TEXT_3_C, th.BLUE_C, 0.55)))
-        painter.drawText(QRectF(track.right() - 40, 0, 40, 16), int(Qt.AlignRight | Qt.AlignVCenter), "Tests")
+        painter.drawText(QRectF(track.right() - 140, 0, 140, 16),
+                         int(Qt.AlignRight | Qt.AlignVCenter), "Everything else")
         painter.end()
 
 
@@ -461,7 +491,7 @@ class SplitStage(QWidget):
         self._morph_t = 1.0
         self._scroll = QTimer(self)
         self._scroll.setInterval(33)
-        self._scroll.timeout.connect(self.update)
+        self._scroll.timeout.connect(self._on_scroll)
 
     def add_sample(self, game_pct: float, test_pct: float):
         now = time.monotonic()
@@ -483,6 +513,14 @@ class SplitStage(QWidget):
             self._samples.popleft()
         if not self._scroll.isActive():
             self._scroll.start()
+
+    def _on_scroll(self):
+        # Left open behind a game, the charts have no business redrawing at
+        # full rate. Once or twice a second still looks alive at a glance.
+        interval = 33 if self.window().isActiveWindow() else 600
+        if self._scroll.interval() != interval:
+            self._scroll.setInterval(interval)
+        self.update()
 
     def showEvent(self, event):
         if self._samples:
@@ -579,7 +617,6 @@ class SplitStage(QWidget):
         shared_border = th.LINE_C
 
         n_to = max(1, len(self._game_cores))
-        o_to = max(1, len(self._other_cores))
         if morphing:
             n_from = max(1, len(self._from_game))
         else:
@@ -888,7 +925,7 @@ class SplitStage(QWidget):
             painter.setClipPath(clip)
             painter.setPen(Qt.NoPen)
             x = rect.left() + pad
-            for i, color in enumerate(colors):
+            for color in colors:
                 painter.setBrush(color)
                 painter.drawEllipse(QPointF(x + dot / 2, cy), dot / 2, dot / 2)
                 x += dot + gap
@@ -898,49 +935,45 @@ class SplitStage(QWidget):
 # --------------------------------------------------------------------------- #
 
 class ProcessModel(QAbstractTableModel):
-    HEADERS = ["Process", "CPU", "Threads", "Role", "Affinity"]
+    """Every process, updated in place so selection and scrolling survive."""
+
+    HEADERS = ["Process", "CPU %", "Threads", "Role", "Cores"]
     WIDTHS = [340, 84, 92, 132, 150]
     NUMERIC = (1, 2)
     RoleKind = Qt.UserRole + 1
+    SortKey = Qt.UserRole + 2
+    SubLine = Qt.UserRole + 3
 
     def __init__(self):
         super().__init__()
         self._rows: list[dict] = []
-        self._visible: list[dict] = []
-        self._filter = ""
-        self._show_all = False
 
     def set_rows(self, rows):
-        self._rows = rows
-        self._refresh_view()
+        rows = sorted(rows, key=lambda row: row["pid"])
+        wanted = {row["pid"] for row in rows}
+        for index in range(len(self._rows) - 1, -1, -1):
+            if self._rows[index]["pid"] not in wanted:
+                self.beginRemoveRows(QModelIndex(), index, index)
+                del self._rows[index]
+                self.endRemoveRows()
+        for index, row in enumerate(rows):
+            if index >= len(self._rows) or self._rows[index]["pid"] != row["pid"]:
+                self.beginInsertRows(QModelIndex(), index, index)
+                self._rows.insert(index, row)
+                self.endInsertRows()
+            else:
+                self._rows[index] = row
+        if rows:
+            self.dataChanged.emit(self.index(0, 0),
+                                  self.index(len(rows) - 1, len(self.HEADERS) - 1))
 
-    def set_filter(self, text):
-        self._filter = text.strip().lower()
-        self._refresh_view()
+    def row(self, index) -> dict:
+        return self._rows[index]
 
-    def set_show_all(self, show_all):
-        self._show_all = bool(show_all)
-        self._refresh_view()
+    def rowCount(self, parent=QModelIndex()):  # noqa: B008
+        return 0 if parent.isValid() else len(self._rows)
 
-    def _refresh_view(self):
-        self.beginResetModel()
-        rows = self._rows if self._show_all else [r for r in self._rows if r["own"]]
-        if self._filter:
-            needle = self._filter
-            rows = [
-                row for row in rows
-                if needle in row["name"].lower()
-                or needle in row["scope"].lower()
-                or needle == str(row["pid"])
-                or needle in row["role"]
-            ]
-        self._visible = rows
-        self.endResetModel()
-
-    def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self._visible)
-
-    def columnCount(self, parent=QModelIndex()):
+    def columnCount(self, parent=QModelIndex()):  # noqa: B008
         return 0 if parent.isValid() else len(self.HEADERS)
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
@@ -956,32 +989,52 @@ class ProcessModel(QAbstractTableModel):
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
             return None
-        row = self._visible[index.row()]
+        row = self._rows[index.row()]
         column = index.column()
         if role == Qt.DisplayRole:
-            if column == 0:
-                return row["name"]
-            if column == 1:
-                return f"{row['cpu']:.1f}"
-            if column == 2:
-                return str(row["threads"])
-            if column == 3:
-                return th.ROLE_LABEL.get(row["role"], row["role"])
-            if column == 4:
-                return fmt_range(row["affinity"]) if row["affinity"] != "?" else "?"
-        elif role == self.RoleKind:
+            return (row["name"], f"{row['cpu']:.1f}", str(row["threads"]),
+                    th.ROLE_LABEL.get(row["role"], row["role"]),
+                    fmt_range(row["affinity"]))[column]
+        if role == self.SortKey:
+            return (row["name"].lower(), row["cpu"], row["threads"],
+                    row["role"], row["affinity"])[column]
+        if role == self.RoleKind:
             return row["role"]
-        elif role == Qt.TextAlignmentRole and column in self.NUMERIC:
+        if role == self.SubLine:
+            return f"pid {row['pid']}" + (f" · {row['scope']}" if row["scope"] else "")
+        if role == Qt.TextAlignmentRole and column in self.NUMERIC:
             return int(Qt.AlignRight | Qt.AlignVCenter)
-        elif role == Qt.ToolTipRole:
+        if role == Qt.ToolTipRole:
             return (f"pid {row['pid']}   threads {row['threads']}\n"
-                    f"affinity {row['affinity']}\nscope {row['scope'] or '-'}")
+                    f"cores {row['affinity']}\nunit {row['scope'] or '-'}")
         return None
 
-    def pid_at(self, row):
-        if 0 <= row < len(self._visible):
-            return self._visible[row]["pid"]
-        return None
+
+class ProcessFilter(QSortFilterProxyModel):
+    def __init__(self, model):
+        super().__init__()
+        self.setSourceModel(model)
+        self.setSortRole(ProcessModel.SortKey)
+        self.setDynamicSortFilter(True)
+        self._needle = ""
+        self._show_all = False
+
+    def set_filter(self, text):
+        self._needle = text.strip().lower()
+        self.invalidate()
+
+    def set_show_all(self, show_all):
+        self._show_all = bool(show_all)
+        self.invalidate()
+
+    def filterAcceptsRow(self, source_row, _parent):
+        row = self.sourceModel().row(source_row)
+        if not (self._show_all or row["own"]):
+            return False
+        needle = self._needle
+        return (not needle or needle in row["name"].lower() or needle in row["scope"].lower()
+                or needle == str(row["pid"])
+                or needle in th.ROLE_LABEL.get(row["role"], "").lower())
 
 
 class ProcDelegate(QStyledItemDelegate):
@@ -1049,14 +1102,7 @@ class ProcDelegate(QStyledItemDelegate):
 
     def _name(self, painter, rect, index, role):
         name = index.data(Qt.DisplayRole) or ""
-        pid_line = ""
-        row = index.row()
-        model = index.model()
-        if model is not None and 0 <= row < model.rowCount():
-            pid_line = f"pid {model._visible[row]['pid']}"
-            scope = model._visible[row]["scope"]
-            if scope:
-                pid_line += f" · {scope}"
+        pid_line = index.data(ProcessModel.SubLine) or ""
         painter.setFont(self.sans)
         painter.setPen(QPen(th.TEXT_C))
         top = QRectF(rect.left() + self.pad, rect.top() + 6, rect.width() - self.pad - 12, 17)
@@ -1089,14 +1135,16 @@ class SettingRow(QWidget):
         title_label = QLabel(title)
         title_label.setObjectName("SettingTitle")
         text.addWidget(title_label)
-        if description:
-            desc_label = QLabel(description)
-            desc_label.setObjectName("SettingDesc")
-            desc_label.setWordWrap(True)
-            text.addWidget(desc_label)
+        self._description = QLabel(description)
+        self._description.setObjectName("SettingDesc")
+        self._description.setWordWrap(True)
+        text.addWidget(self._description)
         layout.addLayout(text, 1)
         if control is not None:
             layout.addWidget(control, 0, Qt.AlignTop)
+
+    def set_description(self, text: str):
+        self._description.setText(text)
 
 
 # --------------------------------------------------------------------------- #
@@ -1104,32 +1152,41 @@ class SettingRow(QWidget):
 # --------------------------------------------------------------------------- #
 
 MODE_DESCRIPTIONS = {
-    "off": "Everything shares every core. Nothing is pinned.",
-    "boost": "Nothing is pinned — the game simply outranks everything on every core.",
-    "smart": "Recognised test and agent processes are parked on the other side.",
-    "hard": "Everything except the game is parked on the other side.",
+    "off": "Everything shares every core. Nothing is touched.",
+    "boost": "The game keeps every core and everything else yields to it.",
+    "smart": "Tests, builds and agents move to the other side. The rest stays put.",
+    "hard": "Everything except the game moves to the other side.",
 }
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, engine, bridge, config):
+    _load_finished = Signal(int)
+
+    def __init__(self, app):
         super().__init__()
-        self.engine = engine
-        self.bridge = bridge
-        self.cfg = config
+        self.app = app
+        self.engine = app.engine
+        self.cfg = app.cfg
         self.setWindowTitle("CoreSplit")
-        self.resize(1000, 720)
+        self.setWindowIcon(th.make_icon("off"))
+        self.resize(1000, 760)
         self.setMinimumSize(620, 440)
         self._pending_mode: str | None = None
         self._mode = "off"
+        self._snap: dict | None = None
         self._pending_timer = QTimer(self)
         self._pending_timer.setSingleShot(True)
         self._pending_timer.setInterval(3000)
         self._pending_timer.timeout.connect(self._pending_expired)
 
         self._build()
-        bridge.snapshot.connect(self._on_snapshot)
-        bridge.log.connect(self._append_log)
+        self._refresh_guard_hint()
+        app.snapshot.connect(self._on_snapshot)
+        app.log.connect(self._append_log)
+        app.settings_changed.connect(self._sync_settings)
+        app.show_requested.connect(self.raise_window)
+        app.hide_requested.connect(self.hide)
+        self._load_finished.connect(self._test_load_done)
 
     # -- construction ------------------------------------------------------ #
 
@@ -1185,10 +1242,14 @@ class MainWindow(QMainWindow):
             button.setCheckable(True)
             button.setChecked(index == 0)
             button.setCursor(Qt.PointingHandCursor)
-            button.clicked.connect(lambda _=False, i=index: self.stack.setCurrentIndex(i))
+            button.clicked.connect(lambda _=False, i=index: self._show_page(i))
             self._nav_group.addButton(button, index)
             row.addWidget(button)
         return row
+
+    def _show_page(self, index):
+        self.stack.setCurrentIndex(index)
+        self._render()
 
     # -- page 1: status ---------------------------------------------------- #
 
@@ -1209,8 +1270,9 @@ class MainWindow(QMainWindow):
         column.addSpacing(10)
 
         self.title = QLabel("CoreSplit")
-        self.title.setFont(th.font(27, QFont.DemiBold))
+        self.title.setFont(th.font(24, QFont.DemiBold))
         self.title.setAlignment(Qt.AlignCenter)
+        self.title.setWordWrap(True)
         self.title.setStyleSheet("background: transparent;")
         column.addWidget(self.title)
         column.addSpacing(8)
@@ -1221,6 +1283,16 @@ class MainWindow(QMainWindow):
         self.subtitle.setAlignment(Qt.AlignCenter)
         self.subtitle.setWordWrap(True)
         column.addWidget(self.subtitle)
+
+        self.not_game = variant(QPushButton("Not a game?"), "link")
+        self.not_game.setCursor(Qt.PointingHandCursor)
+        self.not_game.setToolTip("Stop treating this program as a game, now and in the future")
+        self.not_game.clicked.connect(self._dismiss_game)
+        policy = self.not_game.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.not_game.setSizePolicy(policy)
+        self.not_game.setVisible(False)
+        column.addWidget(self.not_game, 0, Qt.AlignCenter)
 
         column.addStretch(1)
 
@@ -1264,6 +1336,7 @@ class MainWindow(QMainWindow):
         self.mode_desc.setFont(th.font(9.2))
         self.mode_desc.setStyleSheet(f"color: {th.TEXT_3}; background: transparent;")
         self.mode_desc.setAlignment(Qt.AlignCenter)
+        self.mode_desc.setWordWrap(True)
         column.addWidget(self.mode_desc)
 
         column.addStretch(1)
@@ -1287,7 +1360,7 @@ class MainWindow(QMainWindow):
         self.auto_mode = QComboBox()
         self.auto_mode.addItem("Hard split", "hard")
         self.auto_mode.addItem("Smart split", "smart")
-        self.auto_mode.addItem("Boost — no split", "boost")
+        self.auto_mode.addItem("Boost", "boost")
         index = self.auto_mode.findData(self.cfg["auto_mode"])
         self.auto_mode.setCurrentIndex(max(0, index))
         self.auto_mode.setCursor(Qt.PointingHandCursor)
@@ -1302,8 +1375,8 @@ class MainWindow(QMainWindow):
         guard_row.setSpacing(10)
         self.guard_check = Switch()
         self.guard_check.setChecked(bool(self.cfg["focus_guard"]))
-        self.guard_check.toggled.connect(self._guard_toggled)
-        guard_label = QLabel("Focus guard — agents can't steal focus")
+        self.guard_check.toggled.connect(self.app.set_focus_guard)
+        guard_label = QLabel("Focus guard: agent windows can't interrupt the game")
         guard_label.setFont(th.font(9.4))
         guard_label.setStyleSheet(f"color: {th.TEXT_2}; background: transparent;")
         guard_row.addWidget(self.guard_check)
@@ -1326,6 +1399,7 @@ class MainWindow(QMainWindow):
         self.recent.setFont(th.font(8.4))
         self.recent.setStyleSheet(f"color: {th.TEXT_3}; background: transparent;")
         self.recent.setAlignment(Qt.AlignCenter)
+        self.recent.setWordWrap(True)
         column.addWidget(self.recent)
 
         outer.addLayout(column, 1)
@@ -1355,32 +1429,42 @@ class MainWindow(QMainWindow):
         self.show_all.toggled.connect(self._show_all_toggled)
         toolbar.addWidget(self.show_all)
         toolbar.addStretch(1)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
 
         self.proc_message = QLabel("")
         self.proc_message.setFont(th.font(8.8))
-        self.proc_message.setStyleSheet(f"color: {th.TEXT_3}; background: transparent;")
-        toolbar.addWidget(self.proc_message)
+        self.proc_message.setStyleSheet(f"color: {th.TEXT_2}; background: transparent;")
         self._proc_message_timer = QTimer(self)
         self._proc_message_timer.setSingleShot(True)
         self._proc_message_timer.timeout.connect(lambda: self.proc_message.setText(""))
 
-        self._pin_game_btn = variant(QPushButton("Pin to game"), "ghost")
+        self._pin_game_btn = variant(QPushButton("Pin to game side"), "ghost")
         self._pin_game_btn.clicked.connect(lambda: self._pin_selected("game"))
-        toolbar.addWidget(self._pin_game_btn)
+        actions.addWidget(self._pin_game_btn)
 
-        self._pin_test_btn = variant(QPushButton("Pin to tests"), "ghost")
+        self._pin_test_btn = variant(QPushButton("Pin to other side"), "ghost")
         self._pin_test_btn.clicked.connect(lambda: self._pin_selected("test"))
-        toolbar.addWidget(self._pin_test_btn)
+        actions.addWidget(self._pin_test_btn)
 
         release = variant(QPushButton("Release"), "ghost")
         release.clicked.connect(self._release_selected)
-        toolbar.addWidget(release)
+        actions.addWidget(release)
+
+        as_game = variant(QPushButton("This is a game"), "ghost")
+        as_game.setToolTip("Always recognise the selected program as a game")
+        as_game.clicked.connect(self._mark_as_game)
+        actions.addWidget(as_game)
         layout.addLayout(toolbar)
 
         self.model = ProcessModel()
+        self.proxy = ProcessFilter(self.model)
         self.table = QTableView()
-        self.table.setModel(self.model)
-        self.table.setItemDelegate(ProcDelegate())
+        self.table.setModel(self.proxy)
+        self._delegate = ProcDelegate()
+        self.table.setItemDelegate(self._delegate)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(1, Qt.DescendingOrder)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setShowGrid(False)
@@ -1413,10 +1497,9 @@ class MainWindow(QMainWindow):
         stack.addWidget(self.empty_hint)
         stack.setCurrentWidget(self.table)
         layout.addWidget(table_holder, 1)
-
-        self.model.modelReset.connect(
-            lambda: self.empty_hint.setVisible(self.model.rowCount() == 0)
-        )
+        actions.addStretch(1)
+        actions.addWidget(self.proc_message)
+        layout.addLayout(actions)
         return page
 
     # -- page 3: settings -------------------------------------------------- #
@@ -1461,7 +1544,7 @@ class MainWindow(QMainWindow):
 
         presets_row = QHBoxLayout()
         presets_row.setSpacing(8)
-        for label, cores in (("Balanced 6/6", 6), ("Game-heavy 8/4", 8), ("Test-heavy 4/8", 4)):
+        for label, cores in self._presets():
             button = variant(QPushButton(label), "ghost")
             button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(lambda _=False, c=cores: self._apply_preset(c))
@@ -1490,10 +1573,14 @@ class MainWindow(QMainWindow):
         self.priority_check = Switch()
         self.priority_check.setChecked(bool(self.cfg["game_priority"]))
         self.priority_check.toggled.connect(self._options_changed)
+        reversible = eng.prio.can_set_nice(os.getpid(), 0)
         layout.addWidget(SettingRow(
             "Prioritise the game",
-            "Parked processes run at the lowest priority and yield disk I/O, so "
-            "the game always wins the cores it is given — even with one game.",
+            "Everything on the other side also yields disk access"
+            + (" and CPU time to the game." if reversible else
+               " to the game. Your system does not let programs raise a CPU "
+               "priority again, so CoreSplit leaves those alone; the README "
+               "explains how to allow it."),
             self.priority_check))
 
         self.favour_check = Switch()
@@ -1506,12 +1593,15 @@ class MainWindow(QMainWindow):
             self.favour_check))
 
         self.autostart_check = Switch()
-        self.autostart_check.setChecked(bool(self.cfg["autostart"]))
+        self.autostart_check.setChecked(autostart_path().exists())
         self.autostart_check.toggled.connect(self._autostart_toggled)
         layout.addWidget(SettingRow(
             "Start CoreSplit at login",
             "Hidden in the tray, ready before the first game launches.",
             self.autostart_check))
+
+        self.own_lists = SettingRow("Your games", " ", self._forget_button())
+        layout.addWidget(self.own_lists)
 
         layout.addSpacing(14)
         layout.addWidget(divider())
@@ -1526,8 +1616,8 @@ class MainWindow(QMainWindow):
         steam_button.clicked.connect(self._copy_steam_option)
         layout.addWidget(SettingRow(
             "Steam launch option",
-            "The exact taskset line for this split, ready to paste into a game's "
-            "launch options.",
+            "Starts a game on its side of the CPU from the first moment. Paste it "
+            "into the game's launch options.",
             steam_button))
 
         wrapper_button = variant(QPushButton("Install"), "ghost")
@@ -1535,25 +1625,25 @@ class MainWindow(QMainWindow):
         wrapper_button.clicked.connect(self._install_wrapper)
         layout.addWidget(SettingRow(
             "testcpus wrapper",
-            "Run a one-off command on the test side from any shell: "
+            "Run a one-off command on the other side from any shell: "
             "testcpus cargo test",
             wrapper_button))
 
-        load_button = variant(QPushButton("Run"), "ghost")
+        load_button = self.load_button = variant(QPushButton("Run"), "ghost")
         load_button.setCursor(Qt.PointingHandCursor)
         load_button.clicked.connect(self._run_test_load)
         layout.addWidget(SettingRow(
             "Test load",
-            "Ten seconds of load on the test side. Watch the game's frame time "
-            "stay flat — that is the split working.",
+            "Ten seconds of full load on the other side. Watch the game's frame "
+            "time stay flat: that is the split working.",
             load_button))
 
         reset_button = variant(QPushButton("Release all"), "danger")
         reset_button.setCursor(Qt.PointingHandCursor)
         reset_button.clicked.connect(self._reset_all)
         layout.addWidget(SettingRow(
-            "Release all pins",
-            "Unpin every process, even if the app was killed uncleanly.",
+            "Release everything",
+            "Turn the mode off and put every process back to normal.",
             reset_button))
 
         self.tools_hint = QLabel("")
@@ -1580,6 +1670,7 @@ class MainWindow(QMainWindow):
         self.log_view.setFont(th.font(8.6, mono=True))
         self.log_view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.log_view.setFixedHeight(170)
+        self.log_view.document().setMaximumBlockCount(400)
         log_layout.addWidget(self.log_view)
         layout.addWidget(log_panel)
 
@@ -1587,6 +1678,7 @@ class MainWindow(QMainWindow):
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
+        self._show_own_lists()
         return page
 
     # -- engine -> ui ------------------------------------------------------ #
@@ -1594,51 +1686,57 @@ class MainWindow(QMainWindow):
     def _on_snapshot(self, snap):
         mode = snap["mode"]
         # While a user-picked mode is in flight, snapshots must not move the
-        # selector — the engine's echo of the old mode would drag it back
+        # selector: the engine's echo of the old mode would drag it back
         # before the new mode lands. Matching echoes confirm and unlock.
-        if self._pending_mode is not None:
-            if mode == self._pending_mode:
-                self._pending_mode = None
-                self.segments.set_busy(False)
+        if self._pending_mode is None or mode == self._pending_mode:
+            if self._pending_mode is not None:
+                self._pending_expired()
                 self._pending_timer.stop()
-                self.segments.set_mode(mode)
-        else:
             self.segments.set_mode(mode)
+        if mode != self._mode:
+            self.setWindowIcon(th.make_icon(mode))
         self._mode = mode
-        game_set = eng.parse_cpulist(snap["game_cpus"])
-        test_set = eng.parse_cpulist(snap["test_cpus"])
-        game_span = sum(1 for group in self.engine.topo.ccds if set(group) & game_set)
-        test_span = sum(1 for group in self.engine.topo.ccds if set(group) & test_set)
+        self._snap = snap
+
+        # Per-side usage as a share of each side's capacity, charted in the
+        # tiles. A process at 100 keeps one CPU busy.
+        shares = []
+        for role, cpus in (("game", snap["game_cpus"]), ("test", snap["test_cpus"])):
+            busy = sum(row["cpu"] for row in snap["procs"] if row["role"] == role)
+            shares.append(busy / max(1, len(eng.parse_cpulist(cpus))))
+        self.stage.add_sample(*shares)
+        self._render()
+
+    def _render(self):
+        """Draw the last snapshot. Skipped while hidden in the tray, which is
+        where the window spends the time that matters."""
+        snap = self._snap
+        if snap is None or not self.isVisible():
+            return
+        page = self.stack.currentIndex()
+        if page == 0:
+            self._show_split(snap["game_cpus"], snap["test_cpus"])
+            self._update_status_text(snap)
+        elif page == 1:
+            self.model.set_rows(snap["procs"])
+            self.empty_hint.setVisible(self.proxy.rowCount() == 0)
+        else:
+            self._update_split_hint()
+
+    def _show_split(self, game_cpus: str, test_cpus: str):
+        topo = self.engine.topo
+        game, test = eng.parse_cpulist(game_cpus), eng.parse_cpulist(test_cpus)
         self.stage.set_data(
-            self.engine.topo, snap["game_cpus"], snap["test_cpus"],
-            active=mode in ("smart", "hard"),
-            warning_game=game_span > 1, warning_test=test_span > 1,
-        )
-        total = len(self.engine.topo.physical_cores())
-        self.slider.set_total(total)
+            topo, game_cpus, test_cpus, active=self._mode in ("smart", "hard"),
+            warning_game=topo.span(game) > 1, warning_test=False)
+        self.slider.set_total(len(topo.physical_cores()))
         if not self.slider.is_dragging():
-            self.slider.set_game_cores(
-                self.engine.topo.core_count(eng.parse_cpulist(snap["game_cpus"])))
-        self._update_slider_caption(snap["game_cpus"], snap["test_cpus"])
+            self.slider.set_game_cores(topo.core_count(game))
+        self._update_slider_caption(game, test)
 
-        # Per-side usage as a share of each side's capacity, charted in the tiles.
-        # proc cpu is percent-of-one-core, so a fully busy side sums to ~100*n;
-        # share of capacity is therefore sum / n.
-        g_cpu = sum(row["cpu"] for row in snap["procs"] if row["role"] == "game")
-        t_cpu = sum(row["cpu"] for row in snap["procs"] if row["role"] == "test")
-        g_cap = max(1, len(eng.parse_cpulist(snap["game_cpus"])))
-        t_cap = max(1, len(eng.parse_cpulist(snap["test_cpus"])))
-        self.stage.add_sample(min(100.0, g_cpu / g_cap),
-                              min(100.0, t_cpu / t_cap))
-
-        self._update_status_text(snap)
-        self.model.set_rows(snap["procs"])
-        self._update_split_hint()
-        self.setWindowIcon(th.make_icon(mode))
-
-        if self.log_view.document().isEmpty() and snap["logs"]:
-            for line in snap["logs"]:
-                self._append_log(line)
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._render()
 
     def _pending_expired(self):
         # The engine never echoed the new mode (e.g. it is not running):
@@ -1646,83 +1744,60 @@ class MainWindow(QMainWindow):
         self._pending_mode = None
         self.segments.set_busy(False)
 
-    def _update_slider_caption(self, game_cpus: str, test_cpus: str):
-        game = eng.parse_cpulist(game_cpus)
-        test = eng.parse_cpulist(test_cpus)
-        n = self.engine.topo.core_count(game)
-        m = self.engine.topo.core_count(test)
-        game_span = sum(1 for group in self.engine.topo.ccds if set(group) & game)
-        test_span = sum(1 for group in self.engine.topo.ccds if set(group) & test)
-        if game_span > 1:
-            self.slider_caption.setText(
-                f"{n} / {m} — the game side spans {game_span} cache domains: cross-CCD "
-                "sync runs ~1.5–2× slower (measured), so expect a few % lower FPS "
-                "unless the game truly needs the extra cores")
-            self.slider_caption.setStyleSheet(
-                f"color: {th.AMBER_TEXT}; background: transparent;")
-        elif test_span > 1:
-            self.slider_caption.setText(
-                f"{n} / {m} — the test side spans {test_span} cache domains: tests "
-                "pay the cross-CCD latency while the game keeps a full domain")
-            self.slider_caption.setStyleSheet(
-                f"color: {th.AMBER_TEXT}; background: transparent;")
+    def _update_slider_caption(self, game, test):
+        topo = self.engine.topo
+        text = f"{topo.core_count(game)} / {topo.core_count(test)} cores"
+        if self._mode in ("off", "boost"):
+            text = f"In a split: {text}"
+        warn = topo.span(game) > 1
+        if topo.hybrid:
+            text += (" · the game also runs on efficiency cores, which are slower"
+                     if warn else " · the game stays on the performance cores")
+        elif len(topo.ccds) < 2:
+            text += " · this CPU has one shared cache, so any balance works"
+        elif warn:
+            text += (f" · the game's cores span {topo.span(game)} caches, which costs a few percent "
+                     "unless it truly needs the extra cores")
+        elif topo.span(test) == len(topo.ccds):
+            text += " · the game shares its cache with other work"
         else:
-            self.slider_caption.setText(f"{n} / {m} cores — one cache domain per side")
-            self.slider_caption.setStyleSheet(
-                f"color: {th.TEXT_3}; background: transparent;")
+            text += " · the game has its cache to itself"
+        self.slider_caption.setText(text)
+        self.slider_caption.setStyleSheet(
+            f"color: {th.AMBER_TEXT if warn else th.TEXT_3}; background: transparent;")
 
     def _update_status_text(self, snap):
-        mode = snap["mode"]
-        game = snap.get("game")
-        counts = snap["counts"]
+        mode, game, counts = snap["mode"], snap.get("game"), snap["counts"]
+        word = {"off": "Off", "boost": "Boost", "smart": "Smart split", "hard": "Hard split"}[mode]
+        accent = {"off": th.TEXT_3, "smart": th.BLUE_TEXT}.get(mode, th.AMBER_TEXT)
+        others = " + ".join(snap["games"][1:])
+        alongside = f" · alongside {others}" if others else ""
+        cores = self.engine.topo.core_count(self.engine.topo.all_cpus)
 
-        if mode == "off":
-            self.eyebrow.setText("Off · everything shared")
-            self.eyebrow.setStyleSheet(f"color: {th.TEXT_3}; background: transparent;")
-            self.title.setText("Nothing is pinned")
-            self.subtitle.setText(
-                f"All {self.engine.topo.core_count(self.engine.topo.all_cpus)} physical cores "
-                "serve whatever you run.")
+        if mode == "off" and game:
+            state, title = "a game is running", game["name"]
+            text = "Nothing is moved out of its way. Pick a mode to protect it."
+        elif mode == "off":
+            state, title = "waiting for a game" if self.cfg["auto_enable"] else "idle", "Nothing is pinned"
+            text = f"All {cores} cores serve whatever you run."
+        elif mode == "boost" and game:
+            state, title = "protecting", game["name"]
+            text = f"{eng.processes(counts['yield'])} make way for it on all {cores} cores{alongside}"
         elif mode == "boost":
-            if game:
-                self.eyebrow.setText("Boost · protecting")
-                self.eyebrow.setStyleSheet(f"color: {th.AMBER_TEXT}; background: transparent;")
-                self.title.setText(game["name"])
-                n = counts.get("game", 0)
-                games = snap.get("games") or [game["name"]]
-                others = " + ".join(games[1:])
-                sharing = f" · sharing the spotlight with {others}" if others else ""
-                self.subtitle.setText(
-                    f"{n} process{'es' if n != 1 else ''} run at full speed while everything "
-                    f"else yields{sharing} · no cores are reserved")
-            else:
-                self.eyebrow.setText("Boost · waiting")
-                self.eyebrow.setStyleSheet(f"color: {th.AMBER_TEXT}; background: transparent;")
-                self.title.setText("Waiting for a game")
-                self.subtitle.setText(
-                    "Nothing is pinned — priorities apply the moment a game starts.")
+            state, title = "waiting for a game", "No game running"
+            text = "Nothing changes until a game starts."
+        elif game:
+            state, title = "protecting", game["name"]
+            text = f"{eng.processes(counts['test'])} moved out of its way · found via {game['reason']}{alongside}"
         else:
-            word = "Hard split" if mode == "hard" else "Smart split"
-            accent = th.AMBER_TEXT if mode == "hard" else th.BLUE_TEXT
-            if game:
-                self.eyebrow.setText(f"{word} · protecting")
-                self.eyebrow.setStyleSheet(f"color: {accent}; background: transparent;")
-                self.title.setText(game["name"])
-                n = counts.get("game", 0)
-                games = snap.get("games") or [game["name"]]
-                others = " + ".join(games[1:])
-                sharing = f" · sharing the half with {others}" if others else ""
-                self.subtitle.setText(
-                    f"{n} process{'es' if n != 1 else ''} on the game side · "
-                    f"detected via {game['reason']}{sharing}")
-            else:
-                self.eyebrow.setText(f"{word} · active")
-                self.eyebrow.setStyleSheet(f"color: {accent}; background: transparent;")
-                self.title.setText("No game running")
-                self.subtitle.setText(
-                    "The split is already applied — everything else is parked on the test side.")
-
-        self.mode_desc.setText(MODE_DESCRIPTIONS.get(mode, MODE_DESCRIPTIONS["off"]))
+            state, title = "on", "No game running"
+            text = f"The game side is free: {eng.processes(counts['test'])} already moved over."
+        self.eyebrow.setText(f"{word} · {state}")
+        self.eyebrow.setStyleSheet(f"color: {accent}; background: transparent;")
+        self.title.setText(title)
+        self.subtitle.setText(text)
+        self.mode_desc.setText(MODE_DESCRIPTIONS[mode])
+        self.not_game.setVisible(game is not None)
 
     def _append_log(self, line):
         match = re.match(r"^\[(\d\d:\d\d:\d\d)\]\s*(.*)$", line)
@@ -1742,26 +1817,70 @@ class MainWindow(QMainWindow):
         self._pending_mode = mode
         self.segments.set_busy(True)
         self._pending_timer.start()
-        self.engine.set_mode(mode, manual=True)
+        self.engine.set_mode(mode)
 
     def _slider_changed(self, game_cores: int):
-        game, test = self.engine.topo.split_by_core_count(game_cores)
+        self._use_split(*self.engine.topo.split_by_core_count(game_cores))
+
+    def _use_split(self, game, test):
+        """Save a split and move everything over to it, also mid-game."""
         self.cfg["game_cpus"] = eng.format_cpulist(game)
         self.cfg["test_cpus"] = eng.format_cpulist(test)
         self.cfg.save()
         self.game_cpus.setText(self.cfg["game_cpus"])
         self.test_cpus.setText(self.cfg["test_cpus"])
-        self._update_slider_caption(self.cfg["game_cpus"], self.cfg["test_cpus"])
-        # Reflect the new balance immediately; the engine's next tick makes it
-        # real and the following snapshot confirms it.
-        game_span = sum(1 for group in self.engine.topo.ccds if set(group) & game)
-        test_span = sum(1 for group in self.engine.topo.ccds if set(group) & test)
-        self.stage.set_data(
-            self.engine.topo, self.cfg["game_cpus"], self.cfg["test_cpus"],
-            active=self._mode in ("smart", "hard"),
-            warning_game=game_span > 1, warning_test=test_span > 1,
-        )
+        # Show it right away; the engine's next snapshot confirms it.
+        self._show_split(self.cfg["game_cpus"], self.cfg["test_cpus"])
         self.engine.request("apply_config")
+        try:
+            eng.write_testcpus(self.cfg, self.engine.topo, only_existing=True)
+        except OSError:
+            pass
+
+    def _dismiss_game(self):
+        game = (self._snap or {}).get("game")
+        if game:
+            self._remember_program("not_games", game["name"], "games")
+
+    def _mark_as_game(self):
+        rows = self._selected_rows()
+        if not rows:
+            self._flash("Select a program first")
+            return
+        for key in dict.fromkeys(row["key"] for row in rows):
+            self._remember_program("games", key, "not_games")
+        self._flash("Recognised as a game from now on; Settings can undo this")
+
+    def _remember_program(self, listing, name, opposite):
+        self.cfg[listing] = [*(item for item in self.cfg[listing] if item != name), name]
+        self.cfg[opposite] = [item for item in self.cfg[opposite] if item != name]
+        self.cfg.save()
+        self._show_own_lists()
+        self.engine.request("apply_config")
+
+    def _forget_button(self):
+        button = self.forget_button = variant(QPushButton("Clear"), "ghost")
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(self._forget_programs)
+        return button
+
+    def _forget_programs(self):
+        self.cfg["games"], self.cfg["not_games"] = [], []
+        self.cfg.save()
+        self._show_own_lists()
+        self.engine.request("apply_config")
+
+    def _show_own_lists(self):
+        games = [Path(name).name for name in self.cfg["games"]]
+        parts = []
+        if games:
+            parts.append("Always a game: " + ", ".join(games) + ".")
+        if self.cfg["not_games"]:
+            parts.append("Never a game: " + ", ".join(self.cfg["not_games"]) + ".")
+        self.own_lists.set_description(" ".join(parts) or (
+            "Most games are recognised on their own. For one that is not, select it on "
+            "the Processes page and choose \u201cThis is a game\u201d."))
+        self.forget_button.setVisible(bool(parts))
 
     def _auto_toggled(self, checked):
         self.cfg["auto_enable"] = bool(checked)
@@ -1777,61 +1896,45 @@ class MainWindow(QMainWindow):
         self.cfg.save()
         self.engine.request("apply_config")
 
-    def _guard_toggled(self, checked):
-        self.cfg["focus_guard"] = bool(checked)
-        self.cfg.save()
-        import guard
-        guard.set_enabled(bool(checked))
-        if checked:
-            self.engine.attach_publisher(guard.Publisher())
-        else:
-            self.engine.attach_publisher(None)
-        self.set_guard_status(bool(checked) and guard.enabled())
-
-    def set_guard_status(self, ready: bool):
-        self._guard_ready = bool(ready)
+    def _sync_settings(self):
+        """Something else changed a setting: the tray, or the command line."""
+        self.guard_check.setChecked(bool(self.cfg["focus_guard"]))
         self._refresh_guard_hint()
 
     def _refresh_guard_hint(self):
-        # On the status screen the hint is only shown when something is wrong:
-        # the guard is on but its KWin service is unreachable.
-        if not hasattr(self, "guard_hint"):
-            return
-        warn = (bool(self.cfg["focus_guard"])
-                and not getattr(self, "_guard_ready", False))
-        self.guard_hint.setText(
-            "The guard is on but CoreSplit's focus service is not reachable, "
-            "so it is inactive.")
-        self.guard_hint.setVisible(warn)
+        """Only speaks up when the guard is on but cannot work here."""
+        self.guard_hint.setText("The focus guard needs KDE Plasma 6, which is not running here.")
+        self.guard_hint.setVisible(bool(self.cfg["focus_guard"]) and not self.app.guard.available())
 
     def _autostart_toggled(self, checked):
-        self.cfg["autostart"] = bool(checked)
-        self.cfg.save()
-        path = Path.home() / ".config/autostart/coresplit.desktop"
-        if checked:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(desktop_entry_text(), encoding="utf-8")
-            self.tools_hint.setText(f"Autostart enabled: {path}")
-        else:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            self.tools_hint.setText("Autostart disabled.")
+        path = autostart_path()
+        try:
+            if checked:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(autostart_entry(), encoding="utf-8")
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            self.tools_hint.setText(f"Could not change autostart: {exc}")
+            self.autostart_check.setChecked(path.exists())
 
     def _filter_changed(self, text):
-        self.model.set_filter(text)
+        self.proxy.set_filter(text)
+        self.empty_hint.setVisible(self.proxy.rowCount() == 0)
 
     def _show_all_toggled(self, checked):
-        self.model.set_show_all(checked)
+        self.proxy.set_show_all(checked)
 
     def _flash(self, text):
         self.proc_message.setText(text)
         self._proc_message_timer.start(5000)
 
+    def _selected_rows(self) -> list[dict]:
+        return [self.model.row(self.proxy.mapToSource(index).row())
+                for index in self.table.selectionModel().selectedRows()]
+
     def _selected_pids(self):
-        rows = {index.row() for index in self.table.selectionModel().selectedRows()}
-        return [pid for pid in (self.model.pid_at(row) for row in rows) if pid]
+        return [row["pid"] for row in self._selected_rows()]
 
     def _pin_selected(self, role):
         pids = self._selected_pids()
@@ -1839,7 +1942,8 @@ class MainWindow(QMainWindow):
             self._flash("Select one or more processes first")
             return
         self.engine.request("manual_pin", pids=pids, role=role)
-        self._flash(f"Pinned {len(pids)} to the {role} side")
+        side = "game" if role == "game" else "other"
+        self._flash(f"Moved {eng.processes(len(pids))} to the {side} side")
 
     def _release_selected(self):
         pids = self._selected_pids()
@@ -1847,7 +1951,18 @@ class MainWindow(QMainWindow):
             self._flash("Select one or more processes first")
             return
         self.engine.request("manual_release", pids=pids)
-        self._flash(f"Released {len(pids)} process(es)")
+        self._flash(f"Released {eng.processes(len(pids))}; "
+                    "CoreSplit leaves them alone now")
+
+    def _presets(self):
+        """Balances that make sense on this CPU, named after what they do."""
+        topo = self.engine.topo
+        total, best = len(topo.physical_cores()), topo.recommended_game_cores()
+        step = max(1, round(total / 6))
+        presets = [("Recommended", best), ("More for the game", best + step),
+                   ("More for the rest", best - step)]
+        return [(f"{label} {cores}/{total - cores}", cores)
+                for label, cores in presets if 0 < cores < total]
 
     def _apply_preset(self, game_cores):
         game, test = self.engine.topo.split_by_core_count(game_cores)
@@ -1860,11 +1975,11 @@ class MainWindow(QMainWindow):
         game = eng.parse_cpulist(self.game_cpus.text())
         test = eng.parse_cpulist(self.test_cpus.text())
         if not game or not test:
-            return None, "Both CPU sets must be non-empty."
+            return None, "Both sides need at least one CPU."
         if not game <= all_cpus or not test <= all_cpus:
             return None, f"CPU numbers must be within 0-{max(all_cpus)}."
         if game & test:
-            return None, f"Game and test sets overlap on {eng.format_cpulist(game & test)}."
+            return None, f"Both sides claim {eng.format_cpulist(game & test)}."
         return (game, test), ""
 
     def _update_split_hint(self):
@@ -1878,16 +1993,17 @@ class MainWindow(QMainWindow):
         game, test = split
         notes = [f"{self.engine.topo.core_count(game)} physical cores for the game, "
                  f"{self.engine.topo.core_count(test)} for everything else."]
-        span = sum(1 for group in self.engine.topo.ccds if set(group) & game)
-        if span > 1:
-            notes.append(f"The game set spans {span} L3 cache domains — cross-CCD sync "
-                         "is ~1.5–2× slower, so prefer a CCD-aligned split unless the "
-                         "game needs the extra cores.")
-        for label, cpus in (("game", game), ("test", test)):
+        if unused := all_cpus_missing(self.engine.topo, game | test):
+            notes.append(f"Nothing will run on {unused} while a split is on.")
+        span = self.engine.topo.span(game)
+        if span > 1 and not self.engine.topo.hybrid:
+            notes.append(f"The game's cores span {span} caches, which costs a few percent "
+                         "unless it truly needs the extra cores.")
+        for label, cpus in (("game", game), ("other", test)):
             split_smt = self.engine.topo.smt_split(cpus)
             if split_smt:
-                notes.append(f"The {label} set splits SMT siblings on "
-                             f"{eng.format_cpulist(split_smt)}, so those cores are shared.")
+                notes.append(f"The {label} side has only half of some cores "
+                             f"({eng.format_cpulist(split_smt)}), so the two sides share them.")
         colour = th.AMBER_TEXT if len(notes) > 1 else th.TEXT_3
         self.split_hint.setText(" ".join(notes))
         self.split_hint.setStyleSheet(f"color: {colour}; background: transparent;")
@@ -1897,13 +2013,8 @@ class MainWindow(QMainWindow):
         if error:
             QMessageBox.warning(self, "Invalid split", error)
             return
-        game, test = split
-        self.cfg["game_cpus"] = eng.format_cpulist(game)
-        self.cfg["test_cpus"] = eng.format_cpulist(test)
-        self.cfg.save()
-        self.engine.request("apply_config")
-        self.engine.request("reset")
-        self.tools_hint.setText("Split applied and pins released; choose a mode to re-engage.")
+        self._use_split(*split)
+        self.tools_hint.setText("Split applied.")
 
     def _copy_steam_option(self):
         self.cfg.ensure_split(self.engine.topo)
@@ -1912,28 +2023,28 @@ class MainWindow(QMainWindow):
         self.tools_hint.setText(f"Copied: {text}")
 
     def _install_wrapper(self):
-        self.cfg.ensure_split(self.engine.topo)
-        path = Path.home() / ".local/bin/testcpus"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(eng.testcpus_script(self.cfg, self.engine.topo), encoding="utf-8")
-        path.chmod(0o755)
-        self.tools_hint.setText(f"Wrapper written to {path}")
+        try:
+            eng.write_testcpus(self.cfg, self.engine.topo)
+        except OSError as exc:
+            self.tools_hint.setText(f"Could not install testcpus: {exc}")
+            return
+        self.tools_hint.setText(f"Installed {eng.testcpus_path()}. It follows the split when you change it.")
 
     def _run_test_load(self):
-        self.tools_hint.setText("Running 10 s of load on the test side…")
-        QApplication.setOverrideCursor(Qt.BusyCursor)
-        try:
-            count = eng.run_test_load(self.cfg, self.engine.topo, 10)
-        finally:
-            QApplication.restoreOverrideCursor()
-        self.tools_hint.setText(
-            f"Finished: {count} busy loops on {self.cfg['test_cpus']}. "
-            "Watch the game's frame time while it runs."
-        )
+        self.load_button.setEnabled(False)
+        self.tools_hint.setText("Ten seconds of load on the other side…")
+        threading.Thread(target=self._test_load, name="coresplit-load", daemon=True).start()
+
+    def _test_load(self):
+        self._load_finished.emit(eng.run_test_load(self.cfg, self.engine.topo, 10))
+
+    def _test_load_done(self, count):
+        self.load_button.setEnabled(True)
+        self.tools_hint.setText(f"Done: {count} cores were fully busy.")
 
     def _reset_all(self):
         self.engine.request("reset")
-        self.tools_hint.setText("All pins released.")
+        self.tools_hint.setText("Everything is back to normal.")
 
     def raise_window(self):
         self.showNormal()
@@ -1942,7 +2053,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         event.ignore()
-        self.hide()
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.hide()
+        else:
+            # Without a tray there would be no way back to a hidden window.
+            self.showMinimized()
 
 
 # --------------------------------------------------------------------------- #
@@ -1950,112 +2065,102 @@ class MainWindow(QMainWindow):
 # --------------------------------------------------------------------------- #
 
 class TrayController(QObject):
-    def __init__(self, app, window, engine, config=None):
+    MODES = (("off", "Off"), ("boost", "Boost"), ("smart", "Smart split"), ("hard", "Hard split"))
+
+    def __init__(self, app, window):
         super().__init__()
         self.app = app
         self.window = window
-        self.engine = engine
-        self.cfg = config
-        self.tray = QSystemTrayIcon(th.make_icon("off"), app)
-        self.tray.setToolTip("CoreSplit — idle")
+        self._shown = None
+        self.tray = QSystemTrayIcon(th.make_icon("off"), self)
+        self.tray.setToolTip("CoreSplit")
 
-        menu = QMenu()
+        menu = self.menu = QMenu()
         self._actions = {}
         group = QActionGroup(menu)
-        group.setExclusive(True)
-        for mode, label in (("off", "Off"), ("smart", "Smart split"), ("hard", "Hard split")):
+        for mode, label in self.MODES:
             action = QAction(label, menu)
             action.setCheckable(True)
             action.setChecked(mode == "off")
-            action.triggered.connect(lambda _=False, m=mode: self.engine.set_mode(m, manual=True))
+            action.triggered.connect(lambda _=False, m=mode: app.engine.set_mode(m))
             group.addAction(action)
             menu.addAction(action)
             self._actions[mode] = action
         menu.addSeparator()
         self.guard_action = QAction("Focus guard", menu)
         self.guard_action.setCheckable(True)
-        if self.cfg is not None:
-            self.guard_action.setChecked(bool(self.cfg["focus_guard"]))
-        self.guard_action.triggered.connect(self._toggle_guard)
+        self.guard_action.triggered.connect(app.set_focus_guard)
         menu.addAction(self.guard_action)
         menu.addSeparator()
-        show = QAction("Show window", menu)
-        show.triggered.connect(self._show)
-        menu.addAction(show)
-        reset = QAction("Release all pins", menu)
-        reset.triggered.connect(lambda: self.engine.request("reset"))
-        menu.addAction(reset)
+        for label, slot in (("Show window", window.raise_window),
+                            ("Release everything", lambda: app.engine.request("reset"))):
+            action = QAction(label, menu)
+            action.triggered.connect(slot)
+            menu.addAction(action)
         menu.addSeparator()
         quit_action = QAction("Quit", menu)
-        quit_action.triggered.connect(self._quit)
+        quit_action.triggered.connect(app.quit)
         menu.addAction(quit_action)
 
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._activated)
+        app.settings_changed.connect(self._sync)
+        app.snapshot.connect(self._update)
+        self._sync()
         self.tray.show()
 
-    def _toggle_guard(self, checked):
-        if self.cfg is None:
-            return
-        import guard
-        self.cfg["focus_guard"] = bool(checked)
-        self.cfg.save()
-        guard.set_enabled(bool(checked))
-        if checked:
-            self.engine.attach_publisher(guard.Publisher())
-        else:
-            self.engine.attach_publisher(None)
-        self.window.guard_check.setChecked(bool(checked))
-        self.window.set_guard_status(bool(checked) and guard.enabled())
+    def _sync(self):
+        self.guard_action.setChecked(bool(self.app.cfg["focus_guard"]))
 
     def _activated(self, reason):
-        if reason == QSystemTrayIcon.Trigger:
-            self._show()
+        if reason != QSystemTrayIcon.Trigger:
+            return
+        if self.window.isActiveWindow():
+            self.window.hide()
+        else:
+            self.window.raise_window()
 
-    def _show(self):
-        self.window.showNormal()
-        self.window.raise_()
-        self.window.activateWindow()
-
-    def _quit(self):
-        self.window.hide()
-        self.engine.stop()
-        self.tray.hide()
-        self.app.quit()
-
-    def update(self, mode):
-        for key, action in self._actions.items():
-            action.setChecked(key == mode)
+    def _update(self, snap):
+        mode = snap["mode"]
+        game = " + ".join(snap["games"])
+        if (mode, game) == self._shown:
+            return  # every icon change is a round trip to the desktop shell
+        self._shown = (mode, game)
+        self._actions[mode].setChecked(True)
         self.tray.setIcon(th.make_icon(mode))
-        self.tray.setToolTip({
-            "off": "CoreSplit — idle",
-            "smart": "CoreSplit — smart split",
-            "hard": "CoreSplit — hard split",
-        }.get(mode, "CoreSplit"))
+        label = dict(self.MODES)[mode]
+        self.tray.setToolTip(f"CoreSplit: {label}" + (f", {game}" if game else ""))
 
 
 # --------------------------------------------------------------------------- #
-# exports used by coresplit.py
+# application
 # --------------------------------------------------------------------------- #
 
-def apply_theme(app):
+def create_application(argv) -> QApplication:
+    app = QApplication(argv)
     th.apply(app)
+    app.setApplicationName("CoreSplit")
+    app.setApplicationDisplayName("CoreSplit")
+    app.setDesktopFileName("coresplit")
+    app.setQuitOnLastWindowClosed(False)
+    return app
 
 
-def make_icon(mode: str = "off") -> QIcon:
-    return th.make_icon(mode)
+def all_cpus_missing(topo, used) -> str:
+    return eng.format_cpulist(set(topo.all_cpus) - set(used))
 
 
-def desktop_entry_text() -> str:
-    launcher = Path.home() / ".local/bin/coresplit"
+def autostart_path() -> Path:
+    return eng.CONFIG_DIR.parent / "autostart/coresplit.desktop"
+
+
+def autostart_entry() -> str:
     return (
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Name=CoreSplit\n"
-        "Comment=Keep games and background test workloads on separate CPU cores\n"
-        f"Exec={launcher}\n"
+        "Comment=Keep games and background work on separate CPU cores\n"
+        f'Exec="{Path.home() / ".local/bin/coresplit"}" --tray\n'
         "Icon=coresplit\n"
         "Terminal=false\n"
-        "Categories=Utility;System;\n"
-        "StartupWMClass=CoreSplit\n"
     )

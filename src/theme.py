@@ -12,12 +12,13 @@ from __future__ import annotations
 from pathlib import Path
 from string import Template
 
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
 ASSET_DIR = Path(__file__).resolve().parent / "assets"
 CHECK_SVG = ASSET_DIR / "check.svg"
 DOT_SVG = ASSET_DIR / "dot.svg"
+CHEVRON_SVG = ASSET_DIR / "chevron.svg"
 
 # -- palette ---------------------------------------------------------------- #
 
@@ -46,7 +47,7 @@ GRAY_TEXT = "#8d97a8"
 DANGER = "#d98080"
 
 SANS = "Adwaita Sans"
-SANS_FALLBACKS = ["Noto Sans", "DejaVu Sans"]
+SANS_FALLBACKS = ["Inter", "Noto Sans", "DejaVu Sans"]
 MONO = "DejaVu Sans Mono"
 
 # -- QColor helpers --------------------------------------------------------- #
@@ -87,9 +88,9 @@ def mix(a: QColor, b: QColor, t: float) -> QColor:
     )
 
 
-ROLE_ACCENT = {"game": AMBER_C, "test": BLUE_C, "other": GRAY_C}
-ROLE_TEXT = {"game": AMBER_TEXT, "test": BLUE_TEXT, "other": GRAY_TEXT}
-ROLE_LABEL = {"game": "Game", "test": "Tests", "other": "Unpinned"}
+ROLE_ACCENT = {"game": AMBER_C, "test": BLUE_C, "yield": BLUE_C, "other": GRAY_C}
+ROLE_TEXT = {"game": AMBER_TEXT, "test": BLUE_TEXT, "yield": BLUE_TEXT, "other": GRAY_TEXT}
+ROLE_LABEL = {"game": "Game side", "test": "Other side", "yield": "Yielding", "other": "Untouched"}
 
 
 # -- typography ------------------------------------------------------------- #
@@ -111,7 +112,8 @@ def caps_font(size: float = 8.0, weight=QFont.DemiBold, spacing: float = 1.3) ->
 # -- stylesheet ------------------------------------------------------------- #
 
 _QSS = Template("""
-QWidget { color: $TEXT; font-family: "$SANS", "Noto Sans", "DejaVu Sans", sans-serif; font-size: 10pt; }
+/* No font here: a rule on QWidget would override every setFont() in the app. */
+QWidget { color: $TEXT; }
 QMainWindow, QWidget#Root { background: $INK; }
 QWidget#ScrollContent, QWidget#ScrollViewport { background: transparent; }
 /* a QStackedWidget inside a scroll area otherwise fills with the palette */
@@ -119,11 +121,9 @@ QStackedWidget { background: transparent; }
 QScrollArea { background: transparent; border: none; }
 
 QLabel { background: transparent; }
-QLabel#Tagline { color: $TEXT_3; font-size: 9pt; }
 QLabel#Hint { color: $TEXT_3; font-size: 8.8pt; }
 QLabel#SettingTitle { font-size: 10pt; font-weight: 600; }
 QLabel#SettingDesc { color: $TEXT_3; font-size: 8.8pt; }
-QLabel#SectionCaps { color: $TEXT_3; font-size: 8.2pt; font-weight: 600; letter-spacing: 1.4px; }
 
 QFrame#Divider { background: $LINE_SOFT; border: none; min-height: 1px; max-height: 1px; }
 
@@ -137,6 +137,9 @@ QPushButton[variant="ghost"] { background: transparent; color: $TEXT_2; border: 
 QPushButton[variant="ghost"]:hover { background: $SURFACE_2; color: $TEXT; }
 QPushButton[variant="danger"] { background: transparent; border: 1px solid #3d2b2d; color: $DANGER; }
 QPushButton[variant="danger"]:hover { background: #241a1c; }
+QPushButton[variant="link"] { background: transparent; border: none; color: $TEXT_3; padding: 3px 8px; font-size: 8.6pt; }
+QPushButton[variant="link"]:hover { color: $TEXT; text-decoration: underline; }
+QPushButton:focus { border: 1px solid #4a5466; }
 QPushButton[variant="nav"] { background: transparent; border: none; border-radius: 9px; color: $TEXT_3; padding: 7px 14px; font-size: 9.5pt; font-weight: 600; }
 QPushButton[variant="nav"]:hover { color: $TEXT_2; }
 QPushButton[variant="nav"]:checked { background: $SURFACE_2; color: $TEXT; }
@@ -148,7 +151,7 @@ QLineEdit::placeholder { color: $TEXT_3; }
 QComboBox { background: transparent; border: 1px solid $LINE; border-radius: 9px; padding: 5px 12px; color: $TEXT_2; }
 QComboBox:hover { color: $TEXT; border-color: #343d4a; }
 QComboBox::drop-down { border: none; width: 22px; }
-QComboBox::down-arrow { image: none; }
+QComboBox::down-arrow { image: url($CHEVRON); width: 12px; height: 12px; }
 QComboBox QAbstractItemView { background: $SURFACE_2; border: 1px solid $LINE; border-radius: 10px; padding: 4px; outline: none; selection-background-color: $SURFACE_3; selection-color: $TEXT; }
 
 QCheckBox { color: $TEXT_2; font-size: 9.3pt; spacing: 9px; background: transparent; }
@@ -159,6 +162,7 @@ QCheckBox::indicator:checked { background: $AMBER; border-color: $AMBER; image: 
 QTableView { background: transparent; border: none; gridline-color: transparent; selection-background-color: transparent; alternate-background-color: transparent; outline: none; }
 QHeaderView { background: transparent; }
 QHeaderView::section { background: transparent; color: $TEXT_3; border: none; border-bottom: 1px solid $LINE_SOFT; padding: 8px 12px; font-size: 8.2pt; font-weight: 600; letter-spacing: 0.8px; }
+QHeaderView::up-arrow, QHeaderView::down-arrow { subcontrol-position: top center; width: 8px; height: 8px; }
 QTableCornerButton::section { background: transparent; border: none; }
 
 QTextEdit, QPlainTextEdit { background: transparent; border: none; color: $TEXT_2; selection-background-color: rgba(224,163,94,0.22); }
@@ -191,7 +195,7 @@ def stylesheet() -> str:
         AMBER=AMBER, AMBER_DIM=AMBER_DIM, AMBER_TEXT=AMBER_TEXT,
         BLUE=BLUE, BLUE_TEXT=BLUE_TEXT, GRAY=GRAY, GRAY_TEXT=GRAY_TEXT,
         DANGER=DANGER, SANS=SANS, MONO=MONO,
-        CHECK=str(CHECK_SVG), DOT=str(DOT_SVG),
+        CHECK=str(CHECK_SVG), DOT=str(DOT_SVG), CHEVRON=str(CHEVRON_SVG),
     )
 
 

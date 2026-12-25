@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""CoreSplit — keep a game on one CCD while tests and agents run on the other.
+"""CoreSplit: keep a game on one half of the CPU and everything else on the other.
 
 Usage:
-    coresplit                 open the GUI
-    coresplit --tray          start in the tray (used by autostart)
-    coresplit show            raise the window (ignored while a game is protected)
-    coresplit focusguard on|off   block agent windows from stealing focus
-    coresplit status          print current state as JSON
-    coresplit boost|smart|hard|off
-                          switch mode in a running instance
-    coresplit reset           release every pin (works without the app running)
-    coresplit detect          show what the game detector currently sees
-    coresplit daemon          headless mode, no GUI
+    coresplit                     open the window
+    coresplit --tray              start hidden in the tray
+    coresplit daemon              run without a window or tray
+
+    coresplit status [--json]     what is it doing right now
+    coresplit detect              which games does it see
+    coresplit hard|smart|boost|off
+                                  switch mode
+    coresplit focusguard on|off   stop agent windows from taking focus
+    coresplit reset               put every process back to normal, even if
+                                  CoreSplit itself died
+    coresplit show | hide | quit  control the running window
+
+    coresplit --help | --version
 """
 
 from __future__ import annotations
@@ -21,25 +25,26 @@ import os
 import signal
 import socket
 import sys
-import time
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import engine as eng
 import detect as det
+import engine as eng
 
-RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "coresplit"
-SOCKET_PATH = RUNTIME_DIR / "control.sock"
+__version__ = "2.0.0"
+
+SOCKET_PATH = eng.RUNTIME_DIR / "control.sock"
 
 
 # --------------------------------------------------------------------------- #
 # ipc
 # --------------------------------------------------------------------------- #
 
-def ipc_send(command: str, timeout: float = 2.0):
+def ipc_send(command: str, timeout: float = 3.0):
     """Send one command to a running instance. Returns the reply dict or None."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -47,17 +52,15 @@ def ipc_send(command: str, timeout: float = 2.0):
             sock.connect(str(SOCKET_PATH))
             sock.sendall((command.strip() + "\n").encode())
             chunks = []
-            while True:
-                data = sock.recv(65536)
-                if not data:
-                    break
+            while data := sock.recv(65536):
                 chunks.append(data)
-                if len(b"".join(chunks)) > 4_000_000:
-                    break
-            raw = b"".join(chunks).decode("utf-8", "replace").strip()
-            return json.loads(raw) if raw else None
+        return json.loads(b"".join(chunks))
     except (OSError, ValueError):
         return None
+
+
+class AlreadyRunning(Exception):
+    pass
 
 
 class IpcServer:
@@ -66,60 +69,65 @@ class IpcServer:
     def __init__(self, handler):
         self._handler = handler
         self._sock = None
-        self._thread = None
         self._stop = False
 
     def start(self):
-        import threading
-        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        # Never steal a socket from a live instance: unlinking it would leave the
-        # first process running with no way to reach it. A socket file that exists
-        # but refuses connections is stale, and only then is it removed.
-        if SOCKET_PATH.exists():
-            if ipc_send("status", timeout=0.4) is not None:
-                raise OSError("another instance is running")
-            try:
-                SOCKET_PATH.unlink()
-            except OSError:
-                pass
+        SOCKET_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if SOCKET_PATH.parent.stat().st_uid != os.getuid():
+            raise OSError(f"{SOCKET_PATH.parent} belongs to someone else")
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._sock.bind(str(SOCKET_PATH))
+        try:
+            self._sock.bind(str(SOCKET_PATH))
+        except OSError:
+            # Two engines would fight over the same processes, so never take a
+            # socket from a live instance. One that nobody listens on is stale.
+            if self._someone_listens():
+                self._sock.close()
+                self._sock = None
+                raise AlreadyRunning from None
+            SOCKET_PATH.unlink()
+            self._sock.bind(str(SOCKET_PATH))
         os.chmod(SOCKET_PATH, 0o600)
         self._sock.listen(8)
         self._sock.settimeout(0.5)
-        self._thread = threading.Thread(target=self._serve, name="coresplit-ipc", daemon=True)
-        self._thread.start()
+        threading.Thread(target=self._serve, name="coresplit-ipc", daemon=True).start()
+
+    @staticmethod
+    def _someone_listens() -> bool:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1.0)
+            try:
+                probe.connect(str(SOCKET_PATH))
+                return True
+            except TimeoutError:
+                return True
+            except OSError:
+                return False
 
     def _serve(self):
         while not self._stop:
             try:
                 conn, _ = self._sock.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
-                break
+                return
             try:
                 with conn:
                     conn.settimeout(3.0)
                     raw = b""
-                    while not raw.endswith(b"\n"):
-                        chunk = conn.recv(4096)
-                        if not chunk:
-                            break
+                    while not raw.endswith(b"\n") and (chunk := conn.recv(4096)):
                         raw += chunk
-                    command = raw.decode("utf-8", "replace").strip()
-                    reply = self._handler(command) if command else {}
+                    reply = self._handler(raw.decode("utf-8", "replace").split())
                     conn.sendall((json.dumps(reply) + "\n").encode())
             except (OSError, ValueError):
                 continue
 
     def stop(self):
+        if self._sock is None or self._stop:
+            return
         self._stop = True
-        try:
-            if self._sock:
-                self._sock.close()
-        except OSError:
-            pass
+        self._sock.close()
         try:
             SOCKET_PATH.unlink()
         except OSError:
@@ -127,133 +135,201 @@ class IpcServer:
 
 
 # --------------------------------------------------------------------------- #
-# gui
+# the running application, with or without a window
 # --------------------------------------------------------------------------- #
 
-def run_gui(config, start_hidden=False):
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication
+def _build_app():
+    """Qt parts are imported here so the plain commands work without PySide6."""
+    from PySide6.QtCore import QObject, QSocketNotifier, Signal, Slot
 
-    import ui
     import guard
 
-    app = QApplication(sys.argv)
-    ui.apply_theme(app)
-    app.setApplicationName("CoreSplit")
-    app.setApplicationDisplayName("CoreSplit")
-    app.setDesktopFileName("coresplit")
-    app.setQuitOnLastWindowClosed(False)
+    class App(QObject):
+        """Ties engine, focus guard and control socket together.
 
-    bridge = ui.Bridge()
-    engine = eng.Engine(config, on_snapshot=bridge.snapshot.emit, on_log=bridge.log.emit)
-    window = ui.MainWindow(engine, bridge, config)
-    window.setWindowIcon(ui.make_icon("off"))
-    tray = ui.TrayController(app, window, engine, config)
+        The engine and the socket run on threads of their own. They only ever
+        emit signals; everything that touches Qt happens on the main thread.
+        """
 
-    # Focus guard: a KWin script that CoreSplit feeds through kwinrc.
-    guard_ready = False
-    if config["focus_guard"]:
-        guard.set_enabled(True)
-        guard_ready = guard.installed() and guard.enabled()
-        engine.attach_publisher(guard.Publisher())
-    window.set_guard_status(guard_ready)
+        snapshot = Signal(dict)
+        log = Signal(str)
+        settings_changed = Signal()
+        show_requested = Signal()
+        hide_requested = Signal()
+        quit_requested = Signal()
+        _guard_wanted = Signal(bool)
 
-    def handle_command(command):
-        parts = command.split()
-        verb = parts[0].lower() if parts else "status"
-        if verb in eng.MODES:
-            engine.set_mode(verb, manual=True)
-            return {"ok": True, "mode": verb}
-        if verb == "reset":
-            engine.request("reset")
-            return {"ok": True, "mode": "off"}
-        if verb == "show":
-            # Never pull focus away from a protected game, even for our own
-            # window. The tray is the user-initiated path.
-            if engine.guard_active():
-                return {"ok": True, "suppressed": True,
-                        "message": "focus guard is protecting the game"}
-            bridge.show_requested.emit()
-            return {"ok": True}
-        if verb == "focusguard":
-            value = parts[1].lower() if len(parts) > 1 else "on"
-            enabled = value in ("on", "true", "1", "yes")
-            config["focus_guard"] = enabled
-            config.save()
-            guard.set_enabled(enabled)
-            if enabled:
-                engine.attach_publisher(guard.Publisher())
-            else:
-                engine.attach_publisher(None)
-            window.set_guard_status(enabled and guard.enabled())
-            return {"ok": True, "focus_guard": enabled}
-        if verb == "hide":
-            window.hide()
-            return {"ok": True}
-        if verb == "quit":
-            engine.stop()
-            tray.tray.hide()
-            app.quit()
-            return {"ok": True}
-        return {"ok": True, "status": engine.status()}
+        def __init__(self, config, qt_app, has_window):
+            super().__init__()
+            self.cfg = config
+            self.qt = qt_app
+            self.has_window = has_window
+            self._quitting = False
+            self.engine = eng.Engine(config, on_snapshot=self.snapshot.emit,
+                                     on_log=self.log.emit, on_guard=self._guard_wanted.emit)
+            self.guard = guard.FocusGuard(self.engine.should_block, eng.RUNTIME_DIR)
+            self._guard_wanted.connect(self.guard.set_active)
+            self.quit_requested.connect(self.quit)
+            self.server = IpcServer(self.handle)
+            self._catch_signals()
 
-    server = IpcServer(handle_command)
+        def start(self):
+            self.server.start()
+            guard.remove_legacy_script()
+            self.engine.start()
+
+        @Slot()
+        def quit(self):
+            """Put everything back, then leave."""
+            if self._quitting:
+                return
+            self._quitting = True
+            self.engine.stop()
+            self.guard.set_active(False)
+            self.server.stop()
+            self.qt.quit()
+
+        def set_focus_guard(self, enabled: bool):
+            self.cfg["focus_guard"] = bool(enabled)
+            self.cfg.save()
+            self.engine.request("refresh")
+            self.settings_changed.emit()
+
+        def handle(self, words) -> dict:
+            """One command from the control socket. Runs on the socket's thread."""
+            verb = words[0].lower() if words else "status"
+            if verb in eng.MODES:
+                self.engine.set_mode(verb)
+                return {"ok": True, "mode": verb}
+            if verb == "reset":
+                self.engine.request("reset")
+                return {"ok": True}
+            if verb == "focusguard" and words[1:] in (["on"], ["off"]):
+                self.set_focus_guard(words[1] == "on")
+                return {"ok": True}
+            if verb in ("show", "hide"):
+                if not self.has_window:
+                    return {"ok": False, "message": "CoreSplit runs as a daemon, without a window."}
+                # Not even our own window may cover a game. Clicking the tray
+                # icon is the way in that is clearly a person's doing.
+                if verb == "show" and self.engine.guard_active():
+                    return {"ok": False, "message": "The focus guard is protecting your game; "
+                                                    "use the tray icon to open the window."}
+                (self.show_requested if verb == "show" else self.hide_requested).emit()
+                return {"ok": True}
+            if verb == "quit":
+                self.quit_requested.emit()
+                return {"ok": True}
+            if verb == "status":
+                return {"ok": True, "status": {**self.engine.status(), "guard": self.guard.working}}
+            return {"ok": False, "message": f"Unknown command: {' '.join(words)}"}
+
+        def _catch_signals(self):
+            """Turn SIGTERM and Ctrl-C into a clean quit.
+
+            Python only runs signal handlers between its own instructions, and
+            Qt's event loop has none, so the signal arrives through a pipe.
+            """
+            self._pipe = socket.socketpair()
+            for end in self._pipe:
+                end.setblocking(False)
+            signal.set_wakeup_fd(self._pipe[1].fileno(), warn_on_full_buffer=False)
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(number, lambda *_: None)
+            self._notifier = QSocketNotifier(self._pipe[0].fileno(), QSocketNotifier.Type.Read, self)
+            self._notifier.activated.connect(self._on_signal)
+
+        def _on_signal(self, *_):
+            try:
+                received = self._pipe[0].recv(64)
+            except OSError:
+                return
+            if any(number in received for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
+                self.quit()
+
+    return App
+
+
+NEEDS_PYSIDE = """CoreSplit needs PySide6 for this. Install it with your package manager:
+  Arch, CachyOS    sudo pacman -S pyside6
+  Fedora           sudo dnf install python3-pyside6
+  Debian, Ubuntu   sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtdbus
+or run ./install.sh --venv to keep a private copy in your home folder."""
+
+
+def run_app(config, window=True, hidden=False) -> int:
+    # Ask first: a second copy must not get as far as touching anything.
+    if reply := ipc_send("show" if window else "status"):
+        if not window:
+            print("CoreSplit is already running.", file=sys.stderr)
+            return 1
+        print(reply.get("message") or "CoreSplit is already running; opened its window.")
+        return 0
     try:
-        server.start()
-    except OSError:
-        # Another instance already owns the control socket. Two engines pinning at
-        # once would fight over the same processes, so hand the request over and
-        # step aside instead of running a second copy.
-        if ipc_send("show"):
-            print("CoreSplit is already running; raised its window.")
-            return 0
-        print("Another CoreSplit instance owns the control socket but is not "
-              "responding. Remove it and retry:\n"
-              f"  rm -f {SOCKET_PATH}", file=sys.stderr)
+        from PySide6.QtCore import QCoreApplication
+        app_class = _build_app()
+        if window:
+            import ui
+    except ImportError:
+        if not window:
+            return run_plain_daemon(config)
+        print(NEEDS_PYSIDE, file=sys.stderr)
         return 1
 
-    bridge.snapshot.connect(lambda snap: tray.update(snap["mode"]))
-    bridge.show_requested.connect(window.raise_window, Qt.QueuedConnection)
-
-    engine.start()
-    if start_hidden:
-        tray.tray.showMessage(
-            "CoreSplit", "Running in the tray. Gaming mode engages automatically.",
-            tray.tray.icon(), 4000,
-        )
+    qt_app = ui.create_application(sys.argv) if window else QCoreApplication(sys.argv)
+    app = app_class(config, qt_app, has_window=window)
+    if window:
+        main_window = ui.MainWindow(app)
+        main_window.tray = ui.TrayController(app, main_window)
     else:
-        window.show()
-
-    app.aboutToQuit.connect(lambda: (engine.stop(), server.stop()))
+        app.log.connect(lambda line: print(line, flush=True))
+        print("CoreSplit is running. Ctrl-C stops it and puts everything back.", flush=True)
     try:
-        return app.exec()
+        app.start()
+    except AlreadyRunning:
+        print("CoreSplit is already running.", file=sys.stderr)
+        return 1
+    if window and not hidden:
+        main_window.show()
+    qt_app.aboutToQuit.connect(app.quit)
+    try:
+        return qt_app.exec()
     finally:
-        engine.stop()
-        server.stop()
+        app.quit()
 
 
-# --------------------------------------------------------------------------- #
-# headless
-# --------------------------------------------------------------------------- #
-
-def run_daemon(config):
+def run_plain_daemon(config) -> int:
+    """Daemon for machines without PySide6: everything but the focus guard."""
     engine = eng.Engine(config, on_log=lambda line: print(line, flush=True))
-    engine.start()
-    print("coresplit daemon running; Ctrl-C to stop", flush=True)
+    done = threading.Event()
 
-    stop = False
+    def handle(words):
+        verb = words[0].lower() if words else "status"
+        if verb in eng.MODES:
+            engine.set_mode(verb)
+        elif verb == "reset":
+            engine.request("reset")
+        elif verb == "quit":
+            done.set()
+        elif verb == "status":
+            return {"ok": True, "status": engine.status()}
+        else:
+            return {"ok": False, "message": f"'{verb}' needs PySide6, which is not installed."}
+        return {"ok": True}
 
-    def _handle(signum, frame):
-        nonlocal stop
-        stop = True
-
-    signal.signal(signal.SIGINT, _handle)
-    signal.signal(signal.SIGTERM, _handle)
+    server = IpcServer(handle)
     try:
-        while not stop:
-            time.sleep(0.5)
-    finally:
-        engine.stop()
+        server.start()
+    except AlreadyRunning:
+        print("CoreSplit is already running.", file=sys.stderr)
+        return 1
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: done.set())
+    engine.start()
+    print("PySide6 is not installed: running without the focus guard.", flush=True)
+    done.wait()
+    engine.stop()
+    server.stop()
     return 0
 
 
@@ -262,112 +338,86 @@ def run_daemon(config):
 # --------------------------------------------------------------------------- #
 
 def print_status(snapshot):
-    if not snapshot:
-        print("CoreSplit is not running.")
-        return 1
-    game = snapshot.get("game")
-    print(f"mode        {snapshot['mode']}")
-    print(f"auto        {'on' if snapshot['auto'] else 'off'} "
-          f"(engages {snapshot['auto_mode']})")
-    print(f"game cpus   {snapshot['game_cpus']}")
-    print(f"test cpus   {snapshot['test_cpus']}")
     counts = snapshot["counts"]
-    print(f"pinned      {counts.get('pinned', 0)} "
-          f"({counts.get('game', 0)} game, {counts.get('test', 0)} test)")
-    if game:
-        print(f"game        {game['name']} (pid {game['pid']}, via {game['reason']})")
-    else:
-        print("game        none detected")
-    games = snapshot.get("games") or []
-    if len(games) > 1:
-        print(f"games       {len(games)} on the game side: " + " + ".join(games))
-    return 0
+    game = snapshot.get("game")
+    print(f"mode         {snapshot['mode']}")
+    print(f"automatic    {snapshot['auto_mode'] if snapshot['auto'] else 'off'}")
+    print(f"game         {' + '.join(snapshot['games']) + ' (via ' + game['reason'] + ')' if game else 'none'}")
+    print(f"game side    {snapshot['game_cpus']}  ({eng.processes(counts['game'])})")
+    print(f"other side   {snapshot['test_cpus']}  ({eng.processes(counts['test'])})")
+    if counts["yield"]:
+        print(f"yielding     {eng.processes(counts['yield'])}")
+    print(f"focus guard  {'protecting the game' if snapshot['guard'] else 'idle'}")
 
 
-def main(argv):
-    args = [arg for arg in argv[1:] if not arg.startswith("--")]
-    flags = {arg for arg in argv[1:] if arg.startswith("--")}
+def print_games(config) -> int:
+    procs = eng.Scanner().scan()
+    found = det.Detector(config).scan(procs)
+    for info in found:
+        print(f"{info.name} (pid {info.pid}, via {info.reason})")
+    if not found:
+        print("No game detected.")
+    return 0 if found else 1
+
+
+def main(argv) -> int:
+    flags = {arg for arg in argv[1:] if arg.startswith("-")}
+    args = [arg for arg in argv[1:] if not arg.startswith("-")]
     command = args[0].lower() if args else ""
 
-    config = eng.Config.load()
-    topo = eng.Topology.read()
-    if config.ensure_split(topo):
-        config.save()
+    if flags & {"--help", "-h"} or command == "help":
+        print(__doc__.strip())
+        return 0
+    if "--version" in flags:
+        print(f"CoreSplit {__version__}")
+        return 0
+    if unknown := flags - {"--tray", "--json"}:
+        print(f"Unknown option: {' '.join(sorted(unknown))}. Try coresplit --help.", file=sys.stderr)
+        return 2
 
     if command in ("", "gui"):
-        return run_gui(config, start_hidden="--tray" in flags)
-
+        return run_app(eng.Config.load(), hidden="--tray" in flags)
     if command == "daemon":
-        return run_daemon(config)
-
-    if command == "reset":
-        reply = ipc_send("reset")
-        if reply:
-            print("All pins released.")
-            return 0
-        restored = eng.reset_standalone()
-        print(f"Released {restored} pinned process(es) from a previous session.")
-        return 0
-
-    if command == "status":
-        reply = ipc_send("status")
-        if reply and "status" in reply:
-            return print_status(reply["status"])
-        print("CoreSplit is not running.")
-        return 1
-
+        return run_app(eng.Config.load(), window=False)
     if command == "detect":
-        reply = ipc_send("status")
-        if reply and "status" in reply:
-            game = reply["status"].get("game")
-            if game:
-                print(f"{game['name']} (pid {game['pid']}, via {game['reason']})")
-            else:
-                print("No game detected.")
-            return 0
-        procs = eng.scan_processes(os.getpid())
-        detector = det.Detector(config)
-        info = detector.update(procs, time.monotonic())
-        if info:
-            print(f"{info.name} (pid {info.pid}, via {info.reason})")
-            return 0
-        print("No game detected.")
-        return 1
+        return print_games(eng.Config.load())
+    if command == "focusguard" and args[1:] not in (["on"], ["off"]):
+        print("Usage: coresplit focusguard on|off", file=sys.stderr)
+        return 2
+    if command not in (*eng.MODES, "status", "reset", "focusguard", "show", "hide", "quit"):
+        print(f"Unknown command: {command}. Try coresplit --help.", file=sys.stderr)
+        return 2
 
-    if command == "show":
-        reply = ipc_send("show")
-        if reply:
-            if reply.get("suppressed"):
-                print("Focus guard is protecting the game; not raising the window.")
+    reply = ipc_send(" ".join(args))
+    if reply is None:
+        if command == "reset":
+            freed = eng.recover_from_disk()
+            print(f"CoreSplit is not running. Put {eng.processes(freed)} back to normal.")
+            return 0
+        if command == "focusguard":
+            config = eng.Config.load()
+            config["focus_guard"] = args[1] == "on"
+            config.save()
+            print(f"Focus guard turned {args[1]}; it applies when CoreSplit starts.")
             return 0
         print("CoreSplit is not running. Start it with: coresplit", file=sys.stderr)
         return 1
-
-    if command == "focusguard":
-        value = args[1].lower() if len(args) > 1 else "on"
-        enabled = value in ("on", "true", "1", "yes")
-        reply = ipc_send(f"focusguard {value}")
-        if reply:
-            print(f"Focus guard {'enabled' if enabled else 'disabled'}.")
-            return 0
-        import guard
-        config["focus_guard"] = enabled
-        config.save()
-        guard.set_enabled(enabled)
-        print(f"Focus guard {'enabled' if enabled else 'disabled'} "
-              "(applies immediately; CoreSplit is not running).")
-        return 0
-
-    if command in eng.MODES:
-        reply = ipc_send(command)
-        if reply:
-            print(f"Mode set to {reply.get('mode', command)}.")
-            return 0
-        print("CoreSplit is not running. Start it first, or run the GUI.", file=sys.stderr)
+    if not reply.get("ok"):
+        print(reply.get("message", "That did not work."), file=sys.stderr)
         return 1
-
-    print(__doc__.strip())
-    return 2
+    if command == "status":
+        snapshot = reply["status"]
+        if "--json" in flags:
+            print(json.dumps(snapshot, indent=2))
+        else:
+            print_status(snapshot)
+    elif command in eng.MODES:
+        print(f"Mode set to {command}.")
+    elif command == "reset":
+        print("Everything is back to normal.")
+    elif command == "focusguard":
+        print(f"Focus guard turned {args[1]}.")
+    return 0
 
 
 if __name__ == "__main__":
