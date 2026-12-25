@@ -1,56 +1,54 @@
-<h1>CoreSplit <br> <sub style="color: gray;">Play videogames without your agents making you lag, or stealing your cursor focus</sub></h1>
+# CoreSplit
+
+**Play games without your agents making them lag, or stealing your focus.**
 
 ![CoreSplit window](docs/screenshot.png)
 
-Your CPU is really two chips in one package, each with its own pool of fast
-cache. A game only needs one of them. CoreSplit keeps everything else on your
-PC (test runs, compiles, coding agents) on the other one while you play, and
-puts it all back when you're done.
+Many Ryzen CPUs are really two chips in one package, each with its own pool of
+fast cache. A game only needs one of them. While you play, CoreSplit keeps
+everything else on your PC (test runs, compiles, coding agents) on the other
+one, and puts it all back when you're done.
 
 ## The problem
 
 When a test run or an agent works while you game, it competes with the game
-for cores and your frame times spike. I was playing THE FINALS when all of a 
-sudden my agent runs `vitetest`, my fps drops to 25-40, and I become infuriated.
-it also likes to steal my mouse.
+for cores and your frame times spike. I was playing THE FINALS when all of a
+sudden my agent runs `vitest`, my fps drops to 25-40, and I become infuriated.
+It also likes to steal my mouse.
 
 ## The solution
 
-While a game is running, CoreSplit moves your other programs to the other half
-of the CPU, and moves everything back once you quit. It notices games through
-GameMode, Steam/Lutris/Heroic install locations, or launcher processes.
+CoreSplit notices when a game starts and picks one of these for you:
 
-- **Hard** (default): moves everything of yours off the game's half. It can't
-  misidentify anything, so nothing slips through.
-- **Smart**: moves only the stuff that looks like tests or agents.
+| Mode | What it does | Good for |
+|---|---|---|
+| **Hard** (default) | Moves everything of yours off the game's cores. It doesn't have to guess what a program is, so nothing slips through. | CPUs with two halves |
+| **Smart** | Moves only tests, builds, agents, and whatever they start. | Keeping your browser or stream on all cores |
+| **Boost** | Moves nothing. The game keeps every core and everything else yields to it. | CPUs with 8 cores or fewer |
 
-A slider sets how many cores each side gets. Six and six is the default and
-the best case, because then each side keeps its own cache to itself. Giving
-the game more makes it use both halves at once, which is slower per core, so
-only do that if a specific game really needs it.
+The **focus guard** stops agent windows from taking your mouse and keyboard
+while you play, including the browser that a test run just opened. Focus goes
+back to wherever it was. If you really want a blocked window, pick it from the
+taskbar or with Alt+Tab (on KDE, twice within three seconds). Browsers, chats
+and terminals are left alone; code editors such as VS Code and Cursor count as
+agents, because that is where agents run.
 
-The focus guard blocks agent windows from taking your mouse and keyboard while
-you play. Your own alt-tab still works, and if you try to open a blocked
-window twice within three seconds it gets through.
+The window shows every core live, amber for the game and blue for everything
+else. Drag the divider between them to change how many cores each side gets. The
+starting point follows your CPU:
 
-## How it works
-
-A Python app with a PySide6 window. A background thread watches the process
-list and, when a game shows up, rewrites the CPU affinity (the list of cores a
-process may run on) of everything you own. Before touching a process it saves
-the original affinity to a state file, so if the app crashes or gets killed,
-the next start puts everything back the way it was. It never restores onto a
-PID that now belongs to a different process. The window, tray icon and the
-`coresplit` command all control the same background engine.
-
-Cores are grouped by shared L3 cache instead of by number, so the odd core
-layout of these chips (cores 0-5 plus 12-17 on one half) is handled correctly
-and keeps working on other hardware.
+- **Two or more caches** (Ryzen 9): the game gets one cache to itself. On X3D
+  chips it is the big one. Giving the game more cores than that makes it reach
+  across both halves, which is usually slower.
+- **Performance and efficiency cores** (recent Intel): the game gets the
+  performance cores.
+- **One shared cache** (most other CPUs): the game gets two thirds. There is
+  less to win here, so try Boost as well.
 
 ## Install
 
-Needs Linux, KDE Plasma (only for the focus guard), Python 3 with PySide6, and
-`taskset`.
+Needs Linux, Python 3.10 or newer, and PySide6. The focus guard needs KDE
+Plasma 6 or [Vela](https://velade.org); everything else works on any desktop.
 
 ```bash
 git clone https://github.com/20plays/coresplit.git
@@ -58,25 +56,101 @@ cd coresplit
 ./install.sh
 ```
 
-No root, nothing outside your home folder. If PySide6 is missing:
-`pip install PySide6` or `pacman -S python-pyside6`.
+No root, nothing outside your home folder. If PySide6 is missing, the installer
+tells you the package name, or run `./install.sh --venv` to keep a private copy.
+Run `./install.sh` again after a `git pull` to update, and
+`./install.sh --uninstall` to remove it.
+
+Then turn on **Settings → Start CoreSplit at login** and forget about it.
+
+## Which games it finds
+
+Steam (native, Proton and non-Steam shortcuts), Heroic, Lutris, Bottles,
+anything using GameMode, Minecraft, and common emulators. Opening a launcher or
+downloading a game doesn't count.
+
+If it misses one, select the program on the **Processes** page and choose **This
+is a game**. If it gets one wrong, click **Not a game?** under its name.
 
 ## Commands
 
 ```bash
-coresplit                     # open the window (it hides to the tray on close)
-coresplit smart|hard|off      # switch mode in a running instance
-coresplit focusguard on|off   # toggle the focus guard
-coresplit status              # what is it doing right now
-coresplit detect              # which game does it see
-coresplit reset               # unpin everything, even if the app died
+coresplit                       # open the window (closing it hides it in the tray)
+coresplit hard|smart|boost|off  # switch mode
+coresplit focusguard on|off     # toggle the focus guard
+coresplit status                # what is it doing right now (--json for scripts)
+coresplit detect                # which games does it see
+coresplit reset                 # put everything back, even if the app died
+coresplit quit                  # put everything back and close
 ```
 
-`coresplit --tray` starts hidden in the tray, `coresplit daemon` runs without a
-window. For games you play often, the Settings page gives you a `taskset` line
-to paste into Steam launch options so the game is pinned before it even
-starts.
+`coresplit --tray` starts hidden and `coresplit daemon` runs without a window.
+
+Settings has two more tools: a launch option for Steam that puts a game on its
+cores before it even starts, and `testcpus`, which runs any command on the other
+side (`testcpus cargo test`).
+
+## Priorities
+
+On top of moving things, CoreSplit makes them yield to the game. Disk priority
+always works. CPU priority (`nice`) has a catch: by default Linux lets you lower
+it but not raise it again, so your programs would stay slow after the game.
+CoreSplit never changes what it can't put back:
+
+- **Hard and Smart** don't depend on it, because the game has its own cores.
+- **Boost** uses systemd's CPU weights instead, which can always be undone. They
+  apply to whole apps, so an agent in the same terminal window as the game isn't
+  slowed down.
+
+To allow real priorities, for Boost or for the game itself, create
+`/etc/security/limits.d/90-coresplit.conf` with your user name and log in again:
+
+```
+yourname - nice -5
+```
+
+## How it works
+
+A background thread looks at the process list every 1.5 seconds. When a game
+shows up, it rewrites the CPU affinity (the list of cores a process may run on)
+of your other programs, thread by thread. What each one had before is saved
+first, so if CoreSplit crashes or gets killed, the next start puts everything
+back. It never touches a process that merely reuses an old ID, and it doesn't
+touch other users' or system processes at all.
+
+Cores are grouped by shared L3 cache instead of by number, so the odd layout of
+these chips (cores 0-5 plus 12-17 on one half) comes out right.
+
+On KDE, the focus guard is a small KWin script that is loaded only while a game
+runs. When a window gets focus, it asks CoreSplit whether that window belongs to
+an agent.
+
+On Vela, CoreSplit follows the windows the way the taskbar does. Vela itself
+stops programs from raising windows that are already open, so only new ones are
+checked. It doesn't tell which program a window belongs to, so CoreSplit goes by
+the window's name and by who is connected to the display. When you and an agent
+have the same browser open, a new window that appears in the middle of a game is
+taken for the agent's.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The tests pin a few processes of their own, never yours.
+
+| File | Job |
+|---|---|
+| `src/detect.py` | finds games |
+| `src/engine.py` | CPU layout, deciding who goes where, doing and undoing it |
+| `src/priority.py` | nice, disk priority, systemd weights |
+| `src/guard.py`, `src/vela.py` | focus guard for KDE and for Vela |
+| `src/ui.py`, `src/theme.py` | window and tray |
+| `src/stage.py` | the live core bars and the divider |
+| `src/coresplit.py` | command line, control socket, startup |
 
 ## License
 
-MIT
+MIT. The font is a cut-down [Archivo](https://github.com/Omnibus-Type/Archivo),
+under the SIL Open Font License (`src/assets/fonts/OFL.txt`).

@@ -6,6 +6,10 @@ Pure Python, no Qt. Both the GUI and the headless daemon drive this class.
 The rule that shapes everything here: a CPU affinity mask is a permission, not an
 exclusion. A process may run on any CPU in its mask, so the only way to keep a game
 clear of other work is to move the other work somewhere else.
+
+The second rule: everything is handed back. What a process had before CoreSplit
+touched it is written to disk first and restored when the game ends, when the
+app stops, or on the next start if it never got the chance.
 """
 
 from __future__ import annotations
@@ -14,16 +18,31 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
+import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+
+import detect
+import priority as prio
 
 HOME = Path.home()
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config")) / "coresplit"
 CONFIG_PATH = CONFIG_DIR / "config.json"
-STATE_PATH = CONFIG_DIR / "state.json"
+
+def _runtime_dir() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(base) / "coresplit" if base else Path(f"/tmp/coresplit-{os.getuid()}")
+
+
+RUNTIME_DIR = _runtime_dir()
+# Pins only mean something until the next reboot, and they change every few
+# seconds while tests run, so the record lives in memory-backed storage.
+STATE_PATH = RUNTIME_DIR / "state.json"
+LEGACY_STATE_PATH = CONFIG_DIR / "state.json"
 
 try:
     CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
@@ -32,20 +51,9 @@ except (ValueError, OSError):  # pragma: no cover - non-Linux
 
 MODES = ("off", "boost", "smart", "hard")
 
-# /proc/<pid>/stat reports comm truncated to 15 characters, so a configured name
-# like "kwin_wayland_wrapper" arrives as "kwin_wayland_wr". Every name comparison
-# has to account for that or the entry silently never matches.
-COMM_LENGTH = 15
-
-
-def comm_matches(comm: str, name: str) -> bool:
-    if not comm or not name:
-        return False
-    return comm == name or comm == name[:COMM_LENGTH]
-
-
-def name_in(comm: str, names) -> bool:
-    return any(comm_matches(comm, name) for name in names)
+ALL_NICE = 19         # parked and yielding work
+BACKGROUND_NICE = 5   # a second game nobody is playing
+GAME_NICE = -5        # the game itself, where the system allows it
 
 DEFAULT_TEST_PATTERNS = [
     # rust
@@ -66,6 +74,13 @@ DEFAULT_TEST_PATTERNS = [
     "coverage", "hypothesis",
 ]
 
+# Coding agents. Whatever they start counts as agent work too, which is what
+# catches the browser a test run opens over your game.
+DEFAULT_AGENTS = [
+    "claude", "codex", "opencode", "zcode", "aider", "gemini", "cursor-agent",
+    "goose", "amp", "crush", "qwen", "droid", "copilot",
+]
+
 DEFAULT_GAME_PATH_MARKERS = [
     "/steamapps/common/",
     "/compatdata/",
@@ -74,14 +89,15 @@ DEFAULT_GAME_PATH_MARKERS = [
 ]
 
 DEFAULT_EMULATORS = [
-    "retroarch", "dolphin-emu", "pcsx2", "rpcs3", "yuzu", "ryujinx", "cemu",
-    "duckstation", "ppsspp", "melonds", "mgba", "snes9x", "mupen64plus",
-    "flycast", "xemu",
+    "retroarch", "dolphin-emu", "pcsx2", "pcsx2-qt", "rpcs3", "yuzu", "eden",
+    "ryujinx", "cemu", "azahar", "shadps4", "duckstation", "duckstation-qt",
+    "ppsspp", "ppssppqt", "ppssppsdl", "melonds", "mgba", "mgba-qt", "snes9x",
+    "snes9x-gtk", "mupen64plus", "flycast", "xemu",
 ]
 
 # In the frame/audio path: these belong on the game CCD, not parked on the test CCD.
 DEFAULT_PROTECTED = [
-    "kwin_wayland", "kwin_wayland_wrapper", "kwin_x11", "Xwayland",
+    "kwin_wayland", "kwin_wayland_wrapper", "kwin_x11", "vela-compositor", "Xwayland",
     "pipewire", "pipewire-pulse", "wireplumber",
     "gamemoded", "gamescope", "gamescopereaper", "mangohud",
 ]
@@ -100,8 +116,16 @@ DEFAULT_UNPINNABLE = [
 # safety entries instead of freezing an old copy.
 ADDITIVE_KEYS = (
     "protected", "unpinnable", "floating", "test_patterns",
-    "emulators", "agent_scopes", "game_path_markers",
+    "emulators", "agents", "agent_scopes", "game_path_markers",
 )
+
+# Shipped entries that turned out to be wrong. Saved configs carry a copy of the
+# old defaults, so they are removed from there as well.
+RETIRED = {
+    # Heroic is a game launcher, not an agent; this kept its windows from
+    # getting focus and parked it as test work.
+    "agent_scopes": {"app-com.heroicgameslauncher.hgl@"},
+}
 
 # Idle session plumbing. Leaving these alone is safer than pinning them.
 DEFAULT_FLOATING = [
@@ -113,6 +137,8 @@ DEFAULT_FLOATING = [
     "kdeconnectd", "gmenudbusmenuproxy", "xembedsniproxy", "at-spi-bus-launcher",
     "at-spi2-registryd", "klauncher", "upowerd", "xwaylandvideobridge",
     "kscreen_backend_launcher", "kio_http_cache_cleaner",
+    "vela-supervise", "vela-shell", "vela-lock", "vela-polkit-agent", "vela-polkit-prompt",
+    "vela-bluetooth", "vela-brightness", "vela-login-watch",
 ]
 
 DEFAULT_CONFIG = {
@@ -120,8 +146,6 @@ DEFAULT_CONFIG = {
     "test_cpus": "",
     "auto_enable": True,
     "auto_mode": "hard",
-    "smart_renice": False,
-    "smart_ioprio": False,
     # With two games open, the background one gets its own cores on the game
     # side but yields priority to the one being played.
     "favour_foreground": True,
@@ -130,8 +154,9 @@ DEFAULT_CONFIG = {
     "game_priority": True,
     "agent_scopes": [
         "app-zcode-", "app-opencode-", "app-code-", "app-ai.opencode",
-        "app-com.heroicgameslauncher.hgl@",
+        "app-cursor-", "app-dev.zed.Zed-",
     ],
+    "agents": DEFAULT_AGENTS,
     "test_patterns": DEFAULT_TEST_PATTERNS,
     "game_path_markers": DEFAULT_GAME_PATH_MARKERS,
     "emulators": DEFAULT_EMULATORS,
@@ -142,8 +167,10 @@ DEFAULT_CONFIG = {
         "gamemode": True,
         "paths": True,
         "launcher": True,
-        "kwin": False,
     },
+    # Programs the user marked as games, and titles they said are not one.
+    "games": [],
+    "not_games": [],
     "hysteresis": {"enter_polls": 3, "exit_seconds": 20},
     "poll_interval": 1.5,
     "autostart": False,
@@ -195,6 +222,8 @@ class Config:
         """
         protected = set(self.data.get("protected") or ())
         shipped = set(DEFAULT_UNPINNABLE)
+        for key, gone in RETIRED.items():
+            self.data[key] = [item for item in self.data[key] if item not in gone]
         self.data["unpinnable"] = [
             name for name in (self.data.get("unpinnable") or ())
             if name in shipped or name not in protected
@@ -212,9 +241,15 @@ class Config:
     def update(self, values):
         self.data = _deep_merge(self.data, values)
 
-    def save(self):
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        _atomic_write(CONFIG_PATH, json.dumps(self.data, indent=2) + "\n")
+    def save(self) -> bool:
+        """Settings that cannot be written still apply until the app closes."""
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            _atomic_write(CONFIG_PATH, json.dumps(self.data, indent=2) + "\n")
+        except OSError as exc:
+            print(f"CoreSplit could not save its settings: {exc}", file=sys.stderr)
+            return False
+        return True
 
     def ensure_split(self, topo):
         """Fill the CPU sets from topology if they are missing or invalid."""
@@ -231,9 +266,16 @@ class Config:
     @classmethod
     def load(cls):
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
+            with open(CONFIG_PATH, encoding="utf-8") as handle:
                 return cls(json.load(handle))
-        except (OSError, ValueError):
+        except OSError:
+            return cls()
+        except (ValueError, TypeError, AttributeError):
+            # Unreadable settings: start fresh, but keep what the user had.
+            try:
+                os.replace(CONFIG_PATH, CONFIG_PATH.with_suffix(".json.broken"))
+            except OSError:
+                pass
             return cls()
 
 
@@ -290,111 +332,128 @@ def format_cpulist(cpus) -> str:
 # topology
 # --------------------------------------------------------------------------- #
 
+def _read_text(path) -> str:
+    try:
+        return Path(path).read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _parse_size(text: str) -> int:
+    """"32768K" -> 32768"""
+    match = re.match(r"(\d+)([KMG]?)", text)
+    if not match:
+        return 0
+    return int(match.group(1)) * {"": 1, "K": 1, "M": 1024, "G": 1024 ** 2}[match.group(2)]
+
+
 class Topology:
     """CPU layout discovered from sysfs.
 
-    CCDs are found from L3 cache sharing, not by halving CPU numbers: on a 9900X
-    that yields 0-5,12-17 and 6-11,18-23, which is what we actually want.
+    `ccds` are groups of CPUs that share a cache, best group for a game first.
+    They come from L3 sharing, not from halving CPU numbers: on a 9900X that
+    yields 0-5,12-17 and 6-11,18-23, which is what we actually want.
     """
 
-    def __init__(self, all_cpus, ccds, siblings):
+    def __init__(self, all_cpus, ccds, siblings, hybrid=False):
         self.all_cpus = sorted(all_cpus)
         self.ccds = [sorted(group) for group in ccds]
         self.siblings = siblings  # cpu -> sorted sibling list
+        self.hybrid = hybrid      # groups are P-cores and E-cores, not caches
+        rank = {cpu: index for index, group in enumerate(self.ccds) for cpu in group}
+        cores = {tuple(siblings.get(cpu, [cpu])) for cpu in self.all_cpus}
+        self._cores = [list(core) for core in
+                       sorted(cores, key=lambda core: (rank.get(core[0], 0), core))]
 
     @classmethod
-    def read(cls):
-        base = Path("/sys/devices/system/cpu")
-        all_cpus = []
-        try:
-            for entry in base.iterdir():
-                name = entry.name
-                if name.startswith("cpu") and name[3:].isdigit():
-                    all_cpus.append(int(name[3:]))
-        except OSError:
-            all_cpus = list(range(os.cpu_count() or 1))
-        all_cpus.sort()
+    def read(cls, base="/sys/devices"):
+        cpu_dir = Path(base) / "system/cpu"
+        # Offline CPUs keep their directory but have no topology, so ask for the
+        # online ones instead of listing what is there.
+        online = parse_cpulist(_read_text(cpu_dir / "online"))
+        all_cpus = sorted(online) or list(range(os.cpu_count() or 1))
 
         siblings = {}
+        caches: dict[str, list[int]] = {}
+        sizes: dict[str, int] = {}
         for cpu in all_cpus:
-            try:
-                raw = (base / f"cpu{cpu}" / "topology" / "thread_siblings_list").read_text()
-                siblings[cpu] = sorted(parse_cpulist(raw.strip()))
-            except OSError:
-                siblings[cpu] = [cpu]
+            node = cpu_dir / f"cpu{cpu}"
+            shared = parse_cpulist(_read_text(node / "topology/thread_siblings_list")) & set(all_cpus)
+            siblings[cpu] = sorted(shared) or [cpu]
+            key = _read_text(node / "cache/index3/shared_cpu_list")
+            caches.setdefault(key, []).append(cpu)
+            sizes[key] = _parse_size(_read_text(node / "cache/index3/size"))
 
-        domains: dict[str, list[int]] = {}
-        for cpu in all_cpus:
-            try:
-                key = (base / f"cpu{cpu}" / "cache" / "index3" / "shared_cpu_list").read_text().strip()
-            except OSError:
-                key = ""
-            domains.setdefault(key, []).append(cpu)
+        # Intel hybrid parts share one L3 but have two very different kinds of
+        # core. The line that matters there is performance against efficiency.
+        fast = parse_cpulist(_read_text(Path(base) / "cpu_core/cpus")) & set(all_cpus)
+        slow = set(all_cpus) - fast
+        if fast and slow:
+            return cls(all_cpus, [fast, slow], siblings, hybrid=True)
 
-        ccds = [sorted(group) for group in domains.values() if group]
-        ccds.sort(key=lambda group: group[0])
-
-        if len(ccds) < 2:
-            # No usable L3 split: fall back to physical-core halves, keeping
-            # SMT siblings together.
-            cores, seen = [], set()
-            for cpu in all_cpus:
-                group = tuple(siblings.get(cpu, [cpu]))
-                if group in seen:
-                    continue
-                seen.add(group)
-                cores.append(list(group))
-            half = max(1, len(cores) // 2)
-            ccds = [
-                sorted(cpu for group in cores[:half] for cpu in group),
-                sorted(cpu for group in cores[half:] for cpu in group),
-            ]
-            ccds = [group for group in ccds if group]
-
-        return cls(all_cpus, ccds, siblings)
+        # Biggest cache first: on an X3D chip that is the half games want.
+        order = sorted(caches, key=lambda key: (-sizes[key], caches[key][0]))
+        return cls(all_cpus, [caches[key] for key in order], siblings)
 
     def physical_cores(self):
-        """Sibling groups in a stable order, one entry per physical core."""
-        cores, seen = [], set()
-        for cpu in self.all_cpus:
-            group = tuple(self.siblings.get(cpu, [cpu]))
-            if group in seen:
-                continue
-            seen.add(group)
-            cores.append(list(group))
-        return cores
+        """Sibling groups, one entry per physical core, game-friendly first."""
+        return [list(core) for core in self._cores]
 
     def core_count(self, cpus) -> int:
         """Number of physical cores fully or partly covered by `cpus`."""
         wanted = set(cpus)
-        return sum(1 for group in self.physical_cores() if wanted.intersection(group))
+        return sum(1 for group in self._cores if wanted.intersection(group))
+
+    def span(self, cpus) -> int:
+        """How many cache domains `cpus` reaches into."""
+        wanted = set(cpus)
+        return sum(1 for group in self.ccds if wanted.intersection(group))
 
     def split_by_core_count(self, game_cores):
-        cores = self.physical_cores()
-        game, test = set(), set()
-        for index, group in enumerate(cores):
-            (game if index < game_cores else test).update(group)
-        return game, test
+        game = {cpu for core in self._cores[:game_cores] for cpu in core}
+        return game, set(self.all_cpus) - game
 
     def split_side(self, cpus, parts):
         """Divide `cpus` into `parts` whole-physical-core blocks, so two games
-        sharing one side each get their own cores instead of colliding."""
+        sharing one side each get their own cores instead of colliding.
+
+        With more games than cores the blocks are reused rather than empty.
+        """
         wanted = set(cpus)
-        cores = [group for group in self.physical_cores() if set(group) & wanted]
-        groups = [[] for _ in range(max(1, parts))]
-        base, extra = divmod(len(cores), len(groups))
-        index = 0
-        for position, group in enumerate(groups):
+        cores = [set(group) & wanted for group in self._cores if set(group) & wanted]
+        if not cores:
+            return [set() for _ in range(parts)]
+        count = max(1, min(parts, len(cores)))
+        base, extra = divmod(len(cores), count)
+        blocks, index = [], 0
+        for position in range(count):
             take = base + (1 if position < extra else 0)
-            group.extend(cores[index:index + take])
+            blocks.append(set().union(*cores[index:index + take]))
             index += take
-        return [set().union(*group) if group else set() for group in groups]
+        return [blocks[position % count] for position in range(max(1, parts))]
+
+    def recommended_game_cores(self) -> int:
+        """Physical cores the game gets out of the box.
+
+        Whole cache domains, until it has half the chip or eight cores. That is
+        one half of a two-CCD Ryzen, and two of the four small domains of a
+        3900X. A chip with a single domain has no seam to split along, so there
+        the game simply gets the larger share.
+        """
+        total = len(self._cores)
+        if len(self.ccds) < 2:
+            return max(1, min(total - 1, round(total * 2 / 3)))
+        if self.hybrid:
+            return self.core_count(self.ccds[0])
+        cores = 0
+        for group in self.ccds[:-1]:
+            cores += self.core_count(group)
+            if cores >= min(total / 2, 8):
+                break
+        return cores
 
     def default_split(self):
-        """Game gets the first CCD, tests get everything else."""
-        game = set(self.ccds[0])
-        test = set(self.all_cpus) - game
-        return game, test
+        return self.split_by_core_count(self.recommended_game_cores())
 
     def smt_split(self, cpus) -> list[int]:
         """CPUs whose SMT sibling is outside `cpus` (a warning signal)."""
@@ -408,14 +467,6 @@ class Topology:
 # --------------------------------------------------------------------------- #
 # /proc readers
 # --------------------------------------------------------------------------- #
-
-def _basename(path: str) -> str:
-    if not path:
-        return ""
-    if path.endswith(" (deleted)"):
-        path = path[:-10]
-    return path.rsplit("/", 1)[-1]
-
 
 @dataclass
 class ProcInfo:
@@ -471,7 +522,7 @@ def _read_stat(pid: int):
 
 def _read_cgroup(pid: int) -> str:
     try:
-        with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8", errors="replace") as handle:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if line.startswith("0::"):
                     return line[3:].strip()
@@ -502,163 +553,374 @@ def _read_cmdline(pid: int):
     return " ".join(parts).strip(), tuple(parts)
 
 
-def read_process(pid: int) -> ProcInfo | None:
-    """Read one process. Used by the focus guard, which must answer per window."""
-    stat = _read_stat(pid)
-    if stat is None:
-        return None
-    comm, state, ppid, ticks, nice, threads, starttime = stat
+def _read_identity(pid: int):
+    """(uid, cgroup, exe, cmdline, argv), or None when the process is gone."""
     try:
         uid = os.stat(f"/proc/{pid}").st_uid
     except OSError:
         return None
     cmdline, argv = _read_cmdline(pid)
-    return ProcInfo(
-        pid=pid, comm=comm, state=state, ppid=ppid, uid=uid,
-        starttime=starttime, threads=threads, nice=nice,
-        cgroup=_read_cgroup(pid), exe=_read_exe(pid),
-        cmdline=cmdline, argv=argv, ticks=ticks,
-        affinity=frozenset(), cpu=0.0,
-    )
+    return uid, _read_cgroup(pid), _read_exe(pid), cmdline, argv
 
 
-def scan_processes(exclude_pid: int, previous=None) -> dict[int, ProcInfo]:
-    """Snapshot every process in /proc.
+def read_process(pid: int) -> ProcInfo | None:
+    """Read one process. Used by the focus guard, which must answer per window."""
+    stat = _read_stat(pid)
+    identity = _read_identity(pid) if stat else None
+    if identity is None:
+        return None
+    comm, state, ppid, ticks, nice, threads, start = stat
+    uid, cgroup, exe, cmdline, argv = identity
+    return ProcInfo(pid=pid, comm=comm, state=state, ppid=ppid, uid=uid, starttime=start,
+                    threads=threads, nice=nice, cgroup=cgroup, exe=exe, cmdline=cmdline,
+                    argv=argv, ticks=ticks, affinity=frozenset())
 
-    `previous` maps pid -> (ticks, timestamp) and is used for CPU percentages.
+
+class Scanner:
+    """Snapshots /proc, remembering what does not change between polls.
+
+    Reading a process in full takes five files. Its path, arguments and unit
+    are settled moments after it starts, so they are read a few times early on
+    and only now and then after that.
     """
-    procs: dict[int, ProcInfo] = {}
-    now = time.monotonic()
-    try:
-        entries = list(os.scandir("/proc"))
-    except OSError:
+
+    REFRESH = 12  # scans between re-reads of the settled part
+
+    def __init__(self):
+        self._known: dict[int, tuple] = {}  # pid -> (start, comm, age, identity)
+        self._ticks: dict[int, int] = {}
+        self._time = 0.0
+
+    def scan(self) -> dict[int, ProcInfo]:
+        now = time.monotonic()
+        elapsed = now - self._time
+        procs: dict[int, ProcInfo] = {}
+        known, ticks_now = {}, {}
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return procs
+        for name in names:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            stat = _read_stat(pid)
+            if stat is None:
+                continue
+            comm, state, ppid, ticks, nice, threads, start = stat
+            old = self._known.get(pid)
+            age = old[2] + 1 if old and old[:2] == (start, comm) else 0
+            if age < 3 or (age + pid) % self.REFRESH == 0:
+                identity = _read_identity(pid)
+                if identity is None:
+                    continue
+            else:
+                identity = old[3]
+            uid, cgroup, exe, cmdline, argv = identity
+            known[pid] = (start, comm, age, identity)
+            ticks_now[pid] = ticks
+            try:
+                affinity = frozenset(os.sched_getaffinity(pid))
+            except OSError:
+                affinity = frozenset()
+            cpu = 0.0
+            if old and old[0] == start and elapsed > 0.05:
+                cpu = max(0.0, (ticks - self._ticks[pid]) / CLOCK_TICKS / elapsed * 100.0)
+            procs[pid] = ProcInfo(
+                pid=pid, comm=comm, state=state, ppid=ppid, uid=uid, starttime=start,
+                threads=threads, nice=nice, cgroup=cgroup, exe=exe, cmdline=cmdline,
+                argv=argv, ticks=ticks, affinity=affinity, cpu=cpu)
+        self._known, self._ticks, self._time = known, ticks_now, now
         return procs
 
-    for entry in entries:
-        name = entry.name
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        if pid == exclude_pid:
-            continue
-        stat = _read_stat(pid)
-        if stat is None:
-            continue
-        comm, state, ppid, ticks, nice, threads, starttime = stat
-        try:
-            uid = os.stat(f"/proc/{pid}").st_uid
-        except OSError:
-            continue
-        try:
-            affinity = frozenset(os.sched_getaffinity(pid))
-        except (OSError, PermissionError):
-            affinity = frozenset()
-        cpu = 0.0
-        if previous and pid in previous:
-            last_ticks, last_time = previous[pid]
-            elapsed = now - last_time
-            if elapsed > 0.05:
-                cpu = max(0.0, (ticks - last_ticks) / CLOCK_TICKS / elapsed * 100.0)
-        cmdline, argv = _read_cmdline(pid)
-        procs[pid] = ProcInfo(
-            pid=pid,
-            comm=comm,
-            state=state,
-            ppid=ppid,
-            uid=uid,
-            starttime=starttime,
-            threads=threads,
-            nice=nice,
-            cgroup=_read_cgroup(pid),
-            exe=_read_exe(pid),
-            cmdline=cmdline,
-            argv=argv,
-            ticks=ticks,
-            affinity=affinity,
-            cpu=cpu,
-        )
-    return procs
 
+class CoreLoads:
+    """How busy each CPU was since the last look, in percent."""
 
-def set_affinity(pid: int, cpus) -> int:
-    """Pin every thread of `pid`. Returns the number of threads updated.
+    def __init__(self, path="/proc/stat"):
+        self._path = path
+        self._last: dict[int, tuple[int, int]] = {}
 
-    sched_setaffinity acts on a single TID, so a process with many threads needs
-    each one touched. Threads created afterwards inherit the mask.
-    """
-    mask = set(cpus)
-    tids = [pid]
-    try:
-        tids = [int(tid) for tid in os.listdir(f"/proc/{pid}/task")]
-    except OSError:
-        pass
-    updated = 0
-    for tid in tids:
-        try:
-            os.sched_setaffinity(tid, mask)
-            updated += 1
-        except (ProcessLookupError, PermissionError, OSError):
-            continue
-    return updated
-
-
-def _sweep_threads(pid: int, mask) -> int:
-    """Re-pin any thread of `pid` that escaped `mask`.
-
-    Games reassign their own threads at runtime (Unreal binds render and task
-    threads explicitly), and a poll only sees the main thread's affinity, so
-    escaped threads are found by walking /proc/<pid>/task. Threads the game
-    restricted to somewhere inside `mask` are left alone — that is deliberate
-    placement, and better cache behaviour.
-    """
-    want = set(mask)
-    fixed = 0
-    try:
-        tids = os.listdir(f"/proc/{pid}/task")
-    except OSError:
-        return 0
-    for tid in tids:
-        try:
-            current = os.sched_getaffinity(int(tid))
-            if not set(current) - want:
+    def sample(self) -> dict[int, float]:
+        now, loads = {}, {}
+        for line in _read_text(self._path).splitlines():
+            name, _, rest = line.partition(" ")
+            if not name.startswith("cpu") or not name[3:].isdigit():
                 continue
-            os.sched_setaffinity(int(tid), mask)
-            fixed += 1
-        except (ProcessLookupError, PermissionError, OSError):
-            continue
-    return fixed
+            # user nice system idle iowait irq softirq steal; the guest columns
+            # after these are already part of user.
+            ticks = [int(part) for part in rest.split()[:8]]
+            cpu, total, idle = int(name[3:]), sum(ticks), sum(ticks[3:5])
+            now[cpu] = (total, idle)
+            before = self._last.get(cpu)
+            if before and total > before[0]:
+                passed = total - before[0]
+                busy = passed - (idle - before[1])
+                loads[cpu] = max(0.0, min(100.0, 100.0 * busy / passed))
+        self._last = now
+        return loads
+
+
+# --------------------------------------------------------------------------- #
+# affinity
+# --------------------------------------------------------------------------- #
+
+def pin_threads(pid: int, mask, ours: set) -> bool:
+    """Move the threads of `pid` onto `mask`. False when none could be moved.
+
+    sched_setaffinity acts on one thread, so each needs touching. A thread
+    that already stays inside the mask is left alone, because games place their
+    own threads deliberately and that is better cache behaviour; unless it sits
+    there because of an earlier mask of `ours`. The kernel may trim a mask to
+    what a container allows; what it made of ours is then added to that set.
+    """
+    mask = frozenset(mask)
+    moved = refused = 0
+    for _ in range(3):  # threads can appear while we walk the list
+        again = False
+        for tid in prio.threads_of(pid):
+            try:
+                current = frozenset(os.sched_getaffinity(tid))
+                if current == mask or (current <= mask and current not in ours):
+                    continue
+                os.sched_setaffinity(tid, mask)
+                ours.add(frozenset(os.sched_getaffinity(tid)))
+                moved += 1
+                again = True
+            except ProcessLookupError:
+                continue
+            except OSError:
+                refused += 1
+        if not again:
+            break
+    return moved > 0 or refused == 0
+
+
+def unpin_threads(pid: int, original, ours):
+    """Give the threads we narrowed their original CPUs back."""
+    for _ in range(3):
+        again = False
+        for tid in prio.threads_of(pid):
+            try:
+                if frozenset(os.sched_getaffinity(tid)) in ours:
+                    os.sched_setaffinity(tid, original)
+                    again = True
+            except OSError:
+                continue
+        if not again:
+            return
+
+
+# --------------------------------------------------------------------------- #
+# what counts as background work
+# --------------------------------------------------------------------------- #
+
+# Programs whose arguments name the real program: `python3 -m pytest`, `npx jest`
+_RUNNER = re.compile(
+    r"^(?:python[\d.]*|bash|sh|dash|zsh|fish|npm|npx|pnpm|yarn|corepack|uv|uvx|poetry|pdm|hatch"
+    r"|env|time|nice|ionice|chrt|taskset|nohup|timeout|setsid|sudo|xvfb-run|ruby|perl|php)$")
+
+
+class WorkClassifier:
+    """Recognises tests, builds and coding agents, and whatever they start."""
+
+    def __init__(self, cfg):
+        self._names = {name.lower() for key in ("test_patterns", "agents")
+                       for name in cfg.get(key) or ()}
+        self._scopes = [(scope, self._compile(scope))
+                        for scope in cfg.get("agent_scopes") or () if scope]
+        self._spared = {name for key in ("protected", "floating", "unpinnable")
+                        for name in cfg.get(key) or ()}
+
+    @staticmethod
+    def _compile(scope: str):
+        """app-code- also has to match app-code@<uuid>.service, which is what
+        Plasma 6 names the same app."""
+        match = re.match(r"^app-(.+?)[-@.]*$", scope)
+        if not match:
+            return re.compile(re.escape(scope))
+        return re.compile(rf"/app-(?:flatpak-)?{re.escape(match.group(1))}(?:[-@.]|\\x2d)")
+
+    def spares(self, proc) -> bool:
+        """Desktop plumbing that is never background work."""
+        return detect.name_matches(proc.comm, self._spared)
+
+    def reason(self, proc) -> str | None:
+        """Why this process, by itself, is background work."""
+        for scope, pattern in self._scopes:
+            if pattern.search(proc.cgroup):
+                return f"cgroup {scope}"
+        exe = detect.basename(proc.exe).lower()
+        for name in (proc.comm.lower(), exe):
+            if name and detect.name_matches(name, self._names):
+                return f"process {name}"
+        if _RUNNER.match(exe or proc.comm.lower()):
+            for token in proc.cmdline.split()[1:7]:
+                if (name := detect.basename(token).lower()) in self._names or name == "unittest":
+                    return f"runs {name}"
+        return None
+
+    def classify(self, procs) -> dict[int, str]:
+        """pid -> reason, including everything started by background work."""
+        found = {pid: reason for pid, proc in procs.items()
+                 if not self.spares(proc) and (reason := self.reason(proc))}
+        children = detect.children_of(procs)
+        for pid in list(found):
+            stack = list(children.get(pid, ()))
+            while stack:
+                child = stack.pop()
+                if child not in found and not self.spares(procs[child]):
+                    found[child] = f"started by {procs[pid].comm}"
+                    stack.extend(children.get(child, ()))
+        return found
 
 
 # --------------------------------------------------------------------------- #
 # state
 # --------------------------------------------------------------------------- #
 
+@dataclass(frozen=True)
+class Plan:
+    """What a process should look like right now."""
+    role: str                       # game | test | yield
+    mask: frozenset | None = None   # None: any core
+    nice: int | None = None         # None: leave it
+    idle_io: bool = False
+
+
 @dataclass
-class PinnedEntry:
+class Entry:
+    """What a process looked like before, and what was done to it."""
     start: int
-    orig: list
-    role: str
-    nice: int | None = None  # original nice, set when we raised it for a background game
+    affinity: list
+    nice: int
+    ioprio: int | None = None
+    role: str = ""
+    mask: frozenset | None = None
+    set_nice: int | None = None
+    idle_io: bool = False
+
+    def to_json(self):
+        data = dict(self.__dict__)
+        data["mask"] = sorted(self.mask) if self.mask else None
+        return data
+
+    @classmethod
+    def from_json(cls, data):
+        if "orig" in data:  # written by CoreSplit 1.x
+            return cls(start=int(data["start"]), affinity=[int(cpu) for cpu in data["orig"]],
+                       nice=0, mask=frozenset())
+        entry = cls(**data)
+        entry.mask = frozenset(entry.mask) if entry.mask else None
+        return entry
 
 
 class EngineState:
     def __init__(self):
         self.mode = "off"
-        self.pinned: dict[int, PinnedEntry] = {}
-        self.manual_roles: dict[int, str] = {}
-        self.roles: dict[int, str] = {}
         self.game = None
         self.game_set: set[int] = set()
+        self.touched: dict[int, Entry] = {}
+        self.units: dict[str, str] = {}      # systemd unit -> weight it had before
+        self.manual: dict[int, tuple[int, str]] = {}  # pid -> (start, role)
+        self.masks: set[frozenset] = set()   # every mask handed out since `since`
+        self.nices: set[int] = set()         # every nice handed out since `since`
+        # Boot-relative tick of the first change. Children forked after it can
+        # inherit our mask without ever being scanned, and need a sweep.
+        self.since = 0
         self.logs: list[str] = []
-        # Boot-relative tick when pinning began. Children forked after this point
-        # inherit a CCD mask at fork time and may never be scanned before the
-        # restore, so they need a sweep of their own.
-        self.engaged_ticks: int = 0
-        # Boost mode: pid -> original nice, recorded when we deprioritised the
-        # process instead of pinning it. Nothing about affinity changes here.
-        self.boost_nice: dict[int, int] = {}
-        self.boost_bg: set[int] = set()   # pids reniced as background games
-        self.boost_active: bool = False
+
+
+def undo(pid: int, entry: Entry, masks):
+    """Give one process back what it had. Never touches a reused pid."""
+    stat = _read_stat(pid)
+    if stat is None or stat[6] != entry.start:
+        return
+    if entry.mask is not None and entry.affinity:
+        unpin_threads(pid, entry.affinity, masks | {entry.mask} if entry.mask else masks)
+    if entry.set_nice is not None:
+        prio.renice(pid, entry.nice, only={entry.set_nice})
+    if entry.idle_io:
+        prio.set_ioprio(pid, entry.ioprio or 0, only_idle=True)
+    entry.mask, entry.set_nice, entry.idle_io = None, None, False
+
+
+def sweep_children(all_cpus, masks, nices, since) -> int:
+    """Free processes that inherited our settings but were never recorded.
+
+    A child forked by a parked parent starts out parked. If it appeared after
+    the last scan, nothing else knows about it and it would stay that way.
+    """
+    if not since:
+        return 0
+    uid, freed = os.getuid(), 0
+    for _ in range(3):  # children of children, while we are looking
+        found = 0
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            stat = _read_stat(pid)
+            if stat is None or stat[6] < since:
+                continue
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != uid:
+                    continue
+                if frozenset(os.sched_getaffinity(pid)) in masks:
+                    unpin_threads(pid, all_cpus, masks)
+                    found += 1
+            except OSError:
+                continue
+            if stat[4] in nices and (stat[4] < 0 or prio.can_set_nice(pid, 0)):
+                prio.renice(pid, 0, only=nices)
+            if (prio.get_ioprio(pid) or 0) >> 13 == 3:
+                prio.set_ioprio(pid, 0, only_idle=True)
+        freed += found
+        if not found:
+            break
+    return freed
+
+
+def _boot_id() -> str:
+    return _read_text("/proc/sys/kernel/random/boot_id")
+
+
+def recover_from_disk() -> int:
+    """Undo what an instance that died left behind. Returns processes freed."""
+    restored = 0
+    for path in (STATE_PATH, LEGACY_STATE_PATH):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        try:
+            if payload.get("boot", _boot_id()) == _boot_id():
+                restored += _recover(payload)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            pass  # not something we wrote
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return restored
+
+
+def _recover(payload) -> int:
+    all_cpus = Topology.read().all_cpus
+    masks = {frozenset(mask) for mask in payload.get("masks") or ()}
+    masks |= {frozenset(parse_cpulist(payload.get(key))) for key in ("game_cpus", "test_cpus")}
+    masks -= {frozenset(), frozenset(all_cpus)}
+    count = 0
+    for pid, data in (payload.get("entries") or {}).items():
+        entry = Entry.from_json(data)
+        stat = _read_stat(int(pid))
+        if stat is not None and stat[6] == entry.start:
+            undo(int(pid), entry, masks)
+            count += 1
+    for unit, weight in (payload.get("units") or {}).items():
+        prio.set_unit_weight(unit, weight)
+    return count + sweep_children(all_cpus, masks, set(payload.get("nices") or ()),
+                                  payload.get("since") or 0)
 
 
 # --------------------------------------------------------------------------- #
@@ -672,44 +934,45 @@ class Engine:
     the Qt layer can marshal them onto the GUI thread.
     """
 
-    def __init__(self, cfg: Config, on_snapshot=None, on_log=None):
+    SWEEP_EVERY = 4  # ticks between looks at individual threads
+
+    def __init__(self, cfg: Config, on_snapshot=None, on_log=None, on_guard=None, topo=None):
         self.cfg = cfg
-        self.topo = Topology.read()
-        self._ensure_split()
+        self.topo = topo or Topology.read()
+        if cfg.ensure_split(self.topo):
+            cfg.save()
         self.on_snapshot = on_snapshot or (lambda snap: None)
         self.on_log = on_log or (lambda line: None)
+        self.on_guard = on_guard or (lambda active: None)
         self._q: queue.Queue = queue.Queue()
+        self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._state = EngineState()
-        self._prev: dict[int, tuple[int, float]] = {}
-        self._last_snapshot: dict = {}
+        self._scanner = Scanner()
+        self._detector = detect.Detector(cfg)
+        self._work = WorkClassifier(cfg)
+        self._trees: list[tuple[int, set[int]]] = []
+        self._roles: dict[int, str] = {}
+        self._last_snapshot: dict | None = None
         self._auto_engaged = False
-        self._manual = False
-        self._dirty = False
-        self._publisher = None
-        self._guard_pids: set[int] = set()
-        self._warned: set[int] = set()
+        self._guarding = False
+        self._announced = False
+        self._refused: dict[int, int] = {}  # pid -> start of processes we may not touch
         self._promote_streak = 0
         self._slice_sig = None
-        from detect import Detector  # local import keeps detect.py free of cycles
-        self._detector = Detector(cfg, self.topo)
-
-    # -- setup ------------------------------------------------------------- #
-
-    def _ensure_split(self):
-        if self.cfg.ensure_split(self.topo):
-            self.cfg.save()
-
-    @property
-    def game_mask(self) -> set[int]:
-        return parse_cpulist(self.cfg["game_cpus"])
-
-    @property
-    def test_mask(self) -> set[int]:
-        return parse_cpulist(self.cfg["test_cpus"])
+        self._ticks = 0
+        self._weights: bool | None = None
 
     # -- public api -------------------------------------------------------- #
+
+    @property
+    def game_mask(self) -> frozenset:
+        return frozenset(parse_cpulist(self.cfg["game_cpus"]))
+
+    @property
+    def test_mask(self) -> frozenset:
+        return frozenset(parse_cpulist(self.cfg["test_cpus"]))
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -720,56 +983,19 @@ class Engine:
 
     def stop(self, timeout=6.0):
         self._stop.set()
-        self._q.put(("shutdown", {}))
+        self._wake.set()
         if self._thread:
             self._thread.join(timeout)
 
     def request(self, name, **kwargs):
         self._q.put((name, kwargs))
+        self._wake.set()
 
-    def set_mode(self, mode, manual=True):
-        self.request("set_mode", mode=mode, manual=manual)
+    def set_mode(self, mode):
+        self.request("set_mode", mode=mode)
 
     def status(self) -> dict:
         return self._last_snapshot or self._build_snapshot({})
-
-    def attach_publisher(self, publisher):
-        """Publish guard state into kwinrc after each tick."""
-        self._publisher = publisher
-
-    def _update_guard_pids(self, procs):
-        """Collect the pids whose windows must never take focus from the game.
-
-        This uses the agent classifier, not the CPU role. In hard mode every
-        process is a "test" process for CPU purposes, but only real agent work
-        should be barred from focus: deliberately alt-tabbing to a browser or a
-        terminal has to keep working.
-        """
-        if not self.guard_active():
-            self._guard_pids = set()
-            return
-        blocked = set()
-        for proc in procs.values():
-            if proc.uid != os.getuid() or proc.pid == os.getpid():
-                continue
-            if proc.pid in self._state.game_set:
-                continue
-            if self._is_test(proc, procs):
-                blocked.add(proc.pid)
-        self._guard_pids = blocked
-
-    def _publish_guard(self):
-        if self._publisher is None:
-            return
-        active = self.guard_active()
-        game_pid = 0
-        if active and self._state.game is not None:
-            game_pid = self._state.game.pid
-        pids = self._guard_pids if active else ()
-        try:
-            self._publisher.publish(active, game_pid, pids)
-        except Exception:
-            pass
 
     # -- focus guard ------------------------------------------------------- #
 
@@ -778,45 +1004,56 @@ class Engine:
         state = self._state
         return bool(self.cfg["focus_guard"]) and state.mode != "off" and state.game is not None
 
-    def is_blocked_pid(self, pid: int) -> bool:
-        """True when this process owns a window that must not take focus.
+    def should_block(self, pid: int) -> bool:
+        """True when a window of this process must not take focus.
 
-        Uses the agent classifier rather than the CPU role, so only automated
-        work is barred; the user's own browser and terminal stay usable.
+        Only tests, builds and agents are barred, whatever the mode: the
+        browser and terminal you alt-tab to yourself keep working. The process
+        and its parents are read fresh, since a stray window usually belongs to
+        something that started a second ago.
         """
-        if not self.guard_active():
+        if not self.guard_active() or pid <= 0 or pid == os.getpid():
             return False
-        if pid <= 0:
-            return True  # IsActive probe
-        if pid == os.getpid():
-            return False
-        if pid in set(self._state.game_set):
-            return False
-        proc = read_process(pid)
-        if proc is None or proc.uid != os.getuid():
-            return False
-        return self._is_test(proc, {pid: proc}) is not None
+        game_set, work, uid = self._state.game_set, self._work, os.getuid()
+        for depth in range(24):
+            proc = read_process(pid)
+            if pid in game_set or proc is None or proc.uid != uid:
+                return False
+            if depth == 0 and work.spares(proc):
+                return False
+            if work.reason(proc):
+                return True
+            pid = proc.ppid
+        return False
+
+    def _update_guard(self):
+        active = self.guard_active()
+        if active != self._guarding:
+            self._guarding = active
+            self._call(self.on_guard, active)
 
     # -- thread loop ------------------------------------------------------- #
 
     def _run(self):
         try:
-            self._restore_stale()
+            if restored := recover_from_disk():
+                self._log(f"recovered {processes(restored)} left over from a previous session")
             while not self._stop.is_set():
                 started = time.monotonic()
-                self._drain()
-                if self._stop.is_set():
-                    break
+                self._wake.clear()
                 try:
+                    self._drain()
                     self._tick()
                 except Exception as exc:  # keep the loop alive
                     self._log(f"engine error: {exc!r}")
-                interval = max(0.2, float(self.cfg["poll_interval"]))
-                self._stop.wait(max(0.05, interval - (time.monotonic() - started)))
+                interval = max(0.5, float(self.cfg["poll_interval"]))
+                self._wake.wait(max(0.05, interval - (time.monotonic() - started)))
         finally:
-            self._restore_all("shutdown")
-            self._save_state()
-            self._emit_snapshot()
+            self._state.mode = "off"
+            self._state.game = None
+            self._release_all("CoreSplit stopped")
+            self._update_guard()
+            self._emit_snapshot({})
 
     def _drain(self):
         while True:
@@ -824,635 +1061,424 @@ class Engine:
                 name, kwargs = self._q.get_nowait()
             except queue.Empty:
                 return
-            if name == "shutdown":
-                self._stop.set()
-                return
             if name == "set_mode":
-                self._set_mode(kwargs.get("mode", "off"), kwargs.get("manual", True))
+                self._set_mode(kwargs["mode"])
             elif name == "reset":
-                self._set_mode("off", manual=True)
-                self._restore_all("reset")
+                self._set_mode("off")
+                self._release_all("reset")
             elif name == "manual_pin":
-                for pid in kwargs.get("pids", []):
-                    self._state.manual_roles[int(pid)] = kwargs.get("role", "test")
-                self._dirty = True
+                for pid in kwargs["pids"]:
+                    self._set_manual(pid, kwargs["role"])
             elif name == "manual_release":
-                for pid in kwargs.get("pids", []):
-                    self._state.manual_roles.pop(int(pid), None)
-                    entry = self._state.pinned.pop(int(pid), None)
-                    if entry:
-                        self._restore_entry(int(pid), entry)
-                self._dirty = True
-            elif name == "refresh":
-                pass
+                for pid in kwargs["pids"]:
+                    self._release_manual(pid)
             elif name == "apply_config":
-                self._detector = type(self._detector)(self.cfg, self.topo)
-                self._dirty = True
+                self._detector.configure(self.cfg)
+                self._work = WorkClassifier(self.cfg)
+                self._slice_sig = None
 
     def _tick(self):
-        procs = scan_processes(os.getpid(), self._prev)
-        self._prev = {pid: (p.ticks, time.monotonic()) for pid, p in procs.items()}
-
+        procs = self._scanner.scan()
+        state = self._state
         game = self._detector.update(procs, time.monotonic())
-        if game and not self._state.game:
+        if game and not state.game:
             self._on_game_start(game)
-        elif not game and self._state.game:
+        elif not game and state.game:
             self._on_game_end()
-        elif game:
-            self._state.game = game
-        if self._state.game is not None:
-            self._follow_foreground(procs)
-
+        else:
+            state.game = game
         self._apply(procs)
-        self._update_guard_pids(procs)
-        self._publish_guard()
+        self._update_guard()
         self._emit_snapshot(procs)
-        if self._dirty:
-            self._save_state()
-            self._dirty = False
 
     # -- mode -------------------------------------------------------------- #
 
-    def _set_mode(self, mode, manual=True):
+    def _set_mode(self, mode, auto=False):
         if mode not in MODES:
-            mode = "off"
-        if manual:
-            self._manual = True
-            self._auto_engaged = False
-        if mode == self._state.mode and not self._state.pinned:
             return
+        state = self._state
+        if not auto and mode == "off":
+            # Off is an instruction for this game, not just for this moment.
+            self._auto_engaged = False
+        if mode == state.mode:
+            return
+        state.mode = mode
+        self._announced = False
+        self._log(f"mode: {mode}" + (" (automatic)" if auto else ""))
         if mode == "off":
-            self._restore_all("mode off")
-        else:
-            if self._state.mode != mode:
-                self._restore_all(f"switch to {mode}")
-        if mode != "off" and not self._state.engaged_ticks:
-            self._state.engaged_ticks = _boot_ticks()
-        self._state.mode = mode
-        self._state.manual_roles.clear()
-        self._warned.clear()
-        self._log(f"mode -> {mode}" + ("" if manual else " (auto)"))
-        self._dirty = True
+            self._release_all()
 
     def _on_game_start(self, game):
         self._state.game = game
-        self._log(f"game detected: {game.name} (pid {game.pid}, {game.reason})")
-        self._manual = False
-        if self.cfg["auto_enable"]:
+        self._log(f"game detected: {game.name} (pid {game.pid}, via {game.reason})")
+        # A mode that was already picked by hand stays, now and afterwards.
+        if self.cfg["auto_enable"] and self._state.mode == "off":
             self._auto_engaged = True
-            self._set_mode(self.cfg["auto_mode"], manual=False)
+            self._set_mode(self.cfg["auto_mode"], auto=True)
 
     def _on_game_end(self):
-        name = getattr(self._state.game, "name", "game")
+        self._log(f"game exited: {self._state.game.name}")
         self._state.game = None
         self._state.game_set = set()
-        self._log(f"game exited: {name}")
-        self._manual = False
+        self._trees = []
+        self._slice_sig = None
         if self._auto_engaged:
             self._auto_engaged = False
-            self._set_mode("off", manual=False)
+            self._set_mode("off", auto=True)
+
+    # -- manual pins ------------------------------------------------------- #
+
+    def _set_manual(self, pid, role):
+        if stat := _read_stat(pid):
+            self._state.manual[pid] = (stat[6], role)
+
+    def _release_manual(self, pid):
+        """Free one process and the children that inherited its cores. While a
+        split is on it stays free instead of being parked again next tick."""
+        state = self._state
+        state.manual.pop(pid, None)
+        if state.mode in ("smart", "hard"):
+            self._set_manual(pid, "free")
+        entry = state.touched.pop(pid, None)
+        if entry is None:
+            return
+        undo(pid, entry, state.masks)
+        parents = {int(name): stat[2] for name in os.listdir("/proc")
+                   if name.isdigit() and (stat := _read_stat(int(name)))}
+        children: dict[int, list[int]] = {}
+        for child, parent in parents.items():
+            children.setdefault(parent, []).append(child)
+        for child in detect.descendants(children, pid) - {pid} - set(state.touched):
+            unpin_threads(child, entry.affinity, state.masks)
+        self._save_state()
+
+    # -- deciding ---------------------------------------------------------- #
+
+    def _find_trees(self, procs):
+        """Process trees of the running games, the one being played first."""
+        game = self._state.game
+        if game is None:
+            self._trees = []
+        else:
+            roots = [game.pid, *game.extra_roots]
+            self._trees = list(zip(roots, detect.game_trees(procs, roots), strict=True))
+            self._follow_foreground(procs)
+        self._state.game_set = set().union(*(tree for _pid, tree in self._trees))
 
     def _follow_foreground(self, procs):
         """With several games running, promote the one being played.
 
         A played game burns CPU; a background one mostly idles. When another
-        game's tree out-burns the primary by a wide margin for a few polls, it
-        becomes the primary: it keeps the un-reniced half and the old primary
-        starts yielding to it.
+        game out-burns the primary by a wide margin for a few polls, it takes
+        over and the old primary starts yielding to it.
         """
-        game = self._state.game
-        extras = [pid for pid in getattr(game, "extra_roots", ()) if pid in procs]
-        if not extras:
+        if len(self._trees) < 2:
             self._promote_streak = 0
             return
-        primary_cpu = self._tree_cpu(procs, [game.pid])
-        rival, rival_cpu = None, 0.0
-        for pid in extras:
-            cpu = self._tree_cpu(procs, [pid])
-            if cpu > rival_cpu:
-                rival, rival_cpu = pid, cpu
-        if rival_cpu > primary_cpu * 3 + 20.0:
-            self._promote_streak += 1
-            if self._promote_streak >= 2:
-                name = self._detector.names().get(rival, f"pid {rival}")
-                self._detector.promote(rival)
-                self._state.game = self._detector.current()
-                self._promote_streak = 0
-                self._log(f"{name} looks like the game being played; promoting it")
-                self._slice_sig = None
-        else:
+        load = [sum(procs[pid].cpu for pid in tree) for _root, tree in self._trees]
+        rival = max(range(1, len(load)), key=load.__getitem__)
+        if load[rival] <= load[0] * 3 + 20.0:
             self._promote_streak = 0
+            return
+        self._promote_streak += 1
+        if self._promote_streak < 2:
+            return
+        self._promote_streak = 0
+        root = self._trees[rival][0]
+        self._detector.promote(root)
+        self._state.game = self._detector.current()
+        self._trees.insert(0, self._trees.pop(rival))
+        self._log(f"{self._state.game.name} looks like the game being played; promoting it")
 
-    def _tree_cpu(self, procs, roots) -> float:
-        return sum(proc.cpu for proc in procs.values()
-                   if proc.pid in self._game_subtree(procs, roots))
+    def _plan(self, procs) -> dict[int, Plan]:
+        """The one place that decides who goes where."""
+        state, cfg = self._state, self.cfg
+        mode, uid = state.mode, os.getuid()
+        boost = mode == "boost"
+        priority = bool(cfg["game_priority"])
+        plans: dict[int, Plan] = {}
 
-    # -- classification ---------------------------------------------------- #
+        park = Plan("test", self.test_mask, ALL_NICE if priority else None, priority)
+        mine = [proc for proc in procs.values() if proc.uid == uid]
+        protected, unpinnable = set(cfg["protected"]), set(cfg["unpinnable"])
+        if boost and state.game is not None:
+            others = Plan("yield", None, ALL_NICE, True)
+            plans = {proc.pid: others for proc in mine if not self._work.spares(proc)}
+        elif mode == "hard":
+            for proc in mine:
+                if detect.name_matches(proc.comm, protected):
+                    plans[proc.pid] = Plan("game", self.game_mask)
+                elif not self._work.spares(proc):
+                    plans[proc.pid] = park
+        elif mode == "smart":
+            work = self._work.classify(procs)
+            plans = {proc.pid: park for proc in mine if proc.pid in work}
 
-    def _game_subtree(self, procs, roots) -> set[int]:
-        if not roots:
-            return set()
-        children: dict[int, list[int]] = {}
-        for proc in procs.values():
-            children.setdefault(proc.ppid, []).append(proc.pid)
-        seen: set[int] = set()
-        stack = [pid for pid in roots if pid in procs]
-        while stack:
-            pid = stack.pop()
-            if pid in seen:
-                continue
-            seen.add(pid)
-            stack.extend(children.get(pid, ()))
+        if mode != "off":
+            slices = [self.game_mask] * len(self._trees)
+            if len(self._trees) > 1 and not boost:
+                # Several games on one side: each gets whole cores of its own,
+                # so a background game cannot steal from the one being played.
+                slices = [frozenset(part) for part in
+                          self.topo.split_side(self.game_mask, len(self._trees))]
+                self._log_slices(slices)
+            for index, (_root, tree) in enumerate(self._trees):
+                if index == 0:
+                    nice = GAME_NICE if priority else None
+                else:
+                    nice = BACKGROUND_NICE if cfg["favour_foreground"] else None
+                plan = Plan("game", None if boost else slices[index], nice)
+                plans.update((pid, plan) for pid in tree if procs[pid].uid == uid)
 
-        # Detached wine/proton helpers can lose the parent link, so also match
-        # anything living in the game's install directory — including the
-        # Proton runtime the game itself runs on. Wine re-parents and maps
-        # drives (S:\...), so directories are matched as substrings of a
-        # normalised path rather than unix prefixes.
-        dirs = set()
-        for pid in roots:
-            proc = procs.get(pid)
-            if not proc:
-                continue
-            marker = _install_root(proc.exe or proc.cmdline)
-            if marker:
-                dirs.add(marker)
-            haystack = f"{proc.exe} {proc.cmdline}".replace("\\", "/")
-            for match in re.finditer(r"steamapps/common/([^/]+)/", haystack):
-                dirs.add(f"steamapps/common/{match.group(1)}")
-            if match := re.search(r"compatdata/(\d+)/", haystack):
-                dirs.add(f"compatdata/{match.group(1)}/")
-        if dirs:
-            for proc in procs.values():
-                if proc.pid in seen:
-                    continue
-                location = f"{proc.exe} {proc.cmdline}".replace("\\", "/")
-                if location and any(d in location for d in dirs):
-                    seen.add(proc.pid)
-        return seen
+        # CoreSplit itself has no business on the game's cores, but it has to
+        # stay responsive, so it is moved without being slowed down.
+        if mode in ("smart", "hard"):
+            plans[os.getpid()] = Plan("test", self.test_mask)
+        else:
+            plans.pop(os.getpid(), None)
 
-    def _is_test(self, proc, procs) -> str | None:
-        for scope in self.cfg["agent_scopes"]:
-            if scope and scope in proc.cgroup:
-                return f"cgroup {scope}"
-        ancestor = self._ancestor_scope(proc, procs)
-        if ancestor:
-            return f"ancestor in {ancestor}"
+        for proc in mine:
+            if detect.name_matches(proc.comm, unpinnable):
+                plans.pop(proc.pid, None)
+        for pid, (start, role) in list(state.manual.items()):
+            if pid not in procs or procs[pid].starttime != start:
+                del state.manual[pid]
+            elif role == "free":
+                plans.pop(pid, None)
+            else:
+                plans[pid] = Plan("game", self.game_mask) if role == "game" else park
+        return {pid: plan for pid, plan in plans.items() if pid in procs}
 
-        names = {proc.comm.lower(), _basename(proc.exe).lower()}
-        patterns = {p.lower() for p in self.cfg["test_patterns"]}
-        for name in names:
-            if name and name_in(name, patterns):
-                return f"process {name}"
-        for token in proc.cmdline.split()[:6]:
-            if _basename(token).lower() in patterns:
-                return f"cmdline {_basename(token)}"
-        if "-m pytest" in proc.cmdline or "unittest" in proc.cmdline:
-            return "pytest"
-        return None
-
-    def _ancestor_scope(self, proc, procs):
-        pid = proc.ppid
-        for _ in range(12):
-            if pid <= 1:
-                return None
-            parent = procs.get(pid)
-            if parent is None:
-                return None
-            for scope in self.cfg["agent_scopes"]:
-                if scope and scope in parent.cgroup:
-                    return scope
-            pid = parent.ppid
-        return None
+    # -- doing ------------------------------------------------------------- #
 
     def _apply(self, procs):
+        self._find_trees(procs)
+        plans = self._plan(procs)
         state = self._state
-        if state.mode == "boost":
-            self._apply_boost(procs)
-            return
-        if state.mode == "off" and not state.manual_roles:
-            self._restore_missing(procs, desired={})
-            return
+        self._ticks += 1
+        sweep = self._ticks % self.SWEEP_EVERY == 0
 
-        roots = []
-        if state.game is not None and state.mode != "off":
-            roots.append(state.game.pid)
-            roots.extend(
-                pid for pid in getattr(state.game, "extra_roots", ()) if pid in procs)
-        # One subtree per root, so each running game can get its own cores.
-        per_root = [(pid, self._game_subtree(procs, [pid])) for pid in roots]
-        game_set = set()
-        for _pid, tree in per_root:
-            game_set |= tree
-        state.game_set = game_set
+        for pid in [pid for pid, start in self._refused.items()
+                    if pid not in procs or procs[pid].starttime != start]:
+            del self._refused[pid]
+        fresh = []
+        for pid in [pid for pid in plans if pid in self._refused]:
+            del plans[pid]
+        for pid in plans:
+            entry = state.touched.get(pid)
+            if entry is None or entry.start != procs[pid].starttime:
+                fresh.append(pid)
+        gone = [pid for pid in state.touched if pid not in plans]
 
-        # Several games on one side: slice the side into whole-physical-core
-        # blocks, one per game, so a background game cannot steal cycles from
-        # the one being played.
-        game_masks: dict[int, set] = {}
-        background: set[int] = set()
-        if len(per_root) > 1:
-            slices = self.topo.split_side(self.game_mask, len(per_root))
-            primary_tree = per_root[0][1]
-            for index, (_pid, tree) in enumerate(per_root):
-                if index > 0:
-                    background |= tree
-                for pid in tree:
-                    game_masks[pid] = slices[index]
-            self._log_slice_layout(per_root, slices, primary_tree)
+        if fresh:
+            if not state.since:
+                state.since = _boot_ticks()
+            for pid in fresh:
+                state.touched[pid] = self._remember(procs[pid])
+            state.masks |= {plan.mask for plan in plans.values() if plan.mask}
+            self._save_state()  # on disk before anything is touched
 
-        desired: dict[int, str] = {}
-        protected = set(self.cfg["protected"])
-        floating = set(self.cfg["floating"])
-        unpinnable = set(self.cfg["unpinnable"])
-        my_uid = os.getuid()
+        slowed, known_masks = True, len(state.masks)
+        for pid, plan in plans.items():
+            slowed &= self._enforce(procs[pid], state.touched[pid], plan, sweep)
+        for pid in gone:
+            undo(pid, state.touched.pop(pid), state.masks)
+        self._apply_units(procs, plans, needed=not slowed)
+        self._roles = {pid: plan.role for pid, plan in plans.items()}
 
-        if state.mode == "smart":
-            for proc in procs.values():
-                if proc.pid in game_set:
-                    desired[proc.pid] = "game"
-                elif self._is_test(proc, procs):
-                    desired[proc.pid] = "test"
-        elif state.mode == "hard":
-            for proc in procs.values():
-                if proc.uid != my_uid:
-                    continue
-                if name_in(proc.comm, unpinnable):
-                    continue
-                if proc.pid in game_set:
-                    desired[proc.pid] = "game"
-                elif name_in(proc.comm, protected):
-                    desired[proc.pid] = "game"
-                elif name_in(proc.comm, floating):
-                    continue
-                else:
-                    desired[proc.pid] = "test"
-
-        for pid, role in state.manual_roles.items():
-            if pid in procs:
-                desired[pid] = role
-
-        game_mask, test_mask = self.game_mask, self.test_mask
-        newly: dict[str, list[ProcInfo]] = {"game": [], "test": []}
-        thread_masks: dict[int, set] = {}
-        for pid, role in desired.items():
-            proc = procs.get(pid)
-            if proc is None:
-                continue
-            if role == "game":
-                want = game_masks.get(pid, game_mask)
+        if fresh:
+            self._announce(plans)
+        if fresh or gone or len(state.masks) != known_masks:
+            if not state.touched and not state.units:
+                self._release_all()
             else:
-                want = test_mask
-            thread_masks[pid] = want
-            entry = state.pinned.get(pid)
-            if entry is not None and entry.nice is not None and pid not in background:
-                # No longer a background game (became primary, or its role
-                # changed): give back the original nice value.
-                self._set_nice(pid, entry.nice)
-                entry.nice = None
-            if entry is None:
-                if not proc.affinity:
-                    continue
-                entry = PinnedEntry(start=proc.starttime, orig=sorted(proc.affinity), role=role)
-                state.pinned[pid] = entry
-                self._dirty = True
-                self._pin(proc, want, role, background=pid in background)
-                newly[role].append(proc)
-            elif entry.start != proc.starttime:
-                # PID reused by a different process; drop the stale record.
-                state.pinned.pop(pid, None)
-                continue
-            elif entry.role != role:
-                entry.role = role
-                self._dirty = True
-                self._pin(proc, want, role, background=pid in background)
-                newly[role].append(proc)
-            elif proc.affinity != want:
-                self._pin(proc, want, role, background=pid in background)
+                self._save_state()
 
-        self._log_pins(newly)
-        self._restore_missing(procs, desired)
-        state.roles = dict(desired)
+    def _remember(self, proc) -> Entry:
+        """Record a process as it was before CoreSplit.
 
-        # Games move their own threads around at runtime, and the poll above
-        # only sees the main thread; periodically pull escapees back in.
-        self._thread_sweep = getattr(self, "_thread_sweep", 0) + 1
-        if thread_masks and self._thread_sweep % 4 == 0:
-            for pid, mask in thread_masks.items():
-                _sweep_threads(pid, mask)
-
-    def _restore_boost(self, reason=""):
-        """Hand every deprioritised process its original nice back."""
-        if not self._state.boost_nice:
-            self._state.boost_active = False
-            return
-        count = len(self._state.boost_nice)
-        for pid, nice in self._state.boost_nice.items():
-            self._set_nice(pid, nice)
-        self._state.boost_nice.clear()
-        self._state.boost_bg.clear()
-        if self._state.boost_active:
-            self._state.boost_active = False
-            message = f"boost released: {count} process(es) back to normal priority"
-            if reason:
-                message += f" ({reason})"
-            self._log(message)
-
-    def _apply_boost(self, procs):
-        """Boost mode: no affinity changes at all.
-
-        While a game runs, every other own-user process sinks to the lowest
-        priority and yields disk I/O, so the game outranks all cores without
-        the machine being split. Everything returns to normal the moment the
-        game exits, the mode changes, or CoreSplit stops.
+        One that started after we did may have inherited our settings from its
+        parent; what it should go back to is what the parent had.
         """
         state = self._state
-        game = state.game
-        if game is None:
-            self._restore_boost("game exited")
-            return
+        entry = Entry(start=proc.starttime, affinity=sorted(proc.affinity),
+                      nice=proc.nice, ioprio=prio.get_ioprio(proc.pid))
+        if state.since and proc.starttime >= state.since:
+            parent = state.touched.get(proc.ppid)
+            if proc.affinity in state.masks:
+                entry.affinity = list(parent.affinity) if parent else list(self.topo.all_cpus)
+                entry.mask = proc.affinity
+            if proc.nice in state.nices:
+                entry.nice = parent.nice if parent else 0
+                entry.set_nice = proc.nice
+            if (entry.ioprio or 0) >> 13 == 3:
+                entry.ioprio = parent.ioprio if parent else 0
+                entry.idle_io = True
+        return entry
 
-        roots = [game.pid]
-        roots.extend(pid for pid in getattr(game, "extra_roots", ()) if pid in procs)
-        per_root = [(pid, self._game_subtree(procs, [pid])) for pid in roots]
-        game_set = set()
-        for _pid, tree in per_root:
-            game_set |= tree
-        state.game_set = game_set
+    def _enforce(self, proc, entry, plan, sweep) -> bool:
+        """Bring one process in line with its plan. False when it should yield
+        but its nice could not be handed back afterwards, so was left alone."""
+        pid, state = proc.pid, self._state
+        entry.role = plan.role
 
-        my_uid = os.getuid()
-        skip = set(self.cfg["protected"]) | set(self.cfg["unpinnable"]) | set(self.cfg["floating"])
-        boost_nice = state.boost_nice
+        if plan.mask is None:
+            if entry.mask is not None:
+                unpin_threads(pid, entry.affinity, state.masks)
+                entry.mask = None
+        elif entry.mask != plan.mask or sweep or not proc.affinity <= plan.mask:
+            state.masks.add(plan.mask)
+            if not pin_threads(pid, plan.mask, state.masks):
+                # Most failures are a process that exited since the scan.
+                if _read_stat(pid) is not None:
+                    self._refused[pid] = proc.starttime
+                    self._log(f"cannot pin {proc.comm} (pid {pid}); leaving it alone")
+                return True
+            entry.mask = plan.mask
 
-        for proc in procs.values():
-            if proc.pid in game_set or proc.uid != my_uid:
-                continue
-            if name_in(proc.comm, skip):
-                continue
-            if proc.pid not in boost_nice and proc.nice < 19:
-                boost_nice[proc.pid] = proc.nice
-            if proc.nice < 19:
-                self._set_nice(proc.pid, 19)
-            _set_ioprio(proc.pid, 3, 0)
-        for pid in [pid for pid in boost_nice if pid not in procs]:
-            # The process left; dropping the record. Restoring a reused pid to
-            # its default nice is harmless.
-            self._set_nice(pid, boost_nice.pop(pid))
-            state.boost_bg.discard(pid)
+        if plan.idle_io != entry.idle_io:
+            if plan.idle_io:
+                prio.set_ioprio(pid, prio.IOPRIO_IDLE)
+            else:
+                prio.set_ioprio(pid, entry.ioprio or 0, only_idle=True)
+            entry.idle_io = plan.idle_io
 
-        # Background games yield to the played one here too, and the played
-        # one gets the same best-effort raise the split gives it. The scan's
-        # nice is one tick stale, so records are handed back before re-raising.
-        if len(per_root) > 1 and self.cfg["favour_foreground"]:
-            for _pid, tree in per_root[1:]:
-                for member in tree:
-                    proc = procs.get(member)
-                    if proc is None or proc.nice >= 5:
-                        continue
-                    if member not in boost_nice:
-                        boost_nice[member] = proc.nice
-                    state.boost_bg.add(member)
-                    self._set_nice(member, 5)
-        if self.cfg["game_priority"]:
-            for member in per_root[0][1]:
-                proc = procs.get(member)
-                if proc is None:
-                    continue
-                if member in state.boost_bg:
-                    # A background game that just became the played one.
-                    if member in boost_nice:
-                        proc.nice = boost_nice.pop(member)
-                        self._set_nice(member, proc.nice)
-                    state.boost_bg.discard(member)
-                if member not in boost_nice and proc.nice > -5:
-                    if self._set_nice(member, -5):
-                        boost_nice[member] = proc.nice
-
-        if not state.boost_active:
-            state.boost_active = True
-            self._log(f"boost: the game outranks everything on all cores; "
-                      f"{len(boost_nice)} process(es) deprioritised, none pinned")
-
-    def _log_pins(self, newly):
-        """Games get a line each; background work is summarised to stay readable."""
-        for proc in newly["game"]:
-            self._log(f"pid {proc.pid} {proc.comm} -> game CCD")
-        tests = newly["test"]
-        if not tests:
-            return
-        names = sorted({proc.comm for proc in tests})
-        preview = ", ".join(names[:6]) + ("…" if len(names) > 6 else "")
-        self._log(f"pinned {len(tests)} background process(es) to test CCD ({preview})")
-
-    def _log_slice_layout(self, per_root, slices, primary_tree):
-        """One line when the per-game core layout changes, not every tick."""
-        names = self._detector.names() if hasattr(self, "_detector") else {}
-        signature = tuple(
-            (pid, tuple(sorted(slices[index])))
-            for index, (pid, _tree) in enumerate(per_root)
-        )
-        if getattr(self, "_slice_sig", None) == signature:
-            return
-        self._slice_sig = signature
-        parts = []
-        for index, (pid, tree) in enumerate(per_root):
-            name = names.get(pid) or (self._state.game.name if self._state.game else f"pid {pid}")
-            role = "foreground" if tree == primary_tree else "background"
-            parts.append(f"{name} ({role}) -> {format_cpulist(slices[index])}")
-        self._log(f"{len(per_root)} games share the game side: " + "; ".join(parts))
-
-    def _set_nice(self, pid, value) -> bool:
-        try:
-            os.setpriority(os.PRIO_PROCESS, pid, value)
+        want = plan.nice
+        if want is not None and want > 0 and entry.nice >= want:
+            want = None  # already nicer than asked
+        if want == entry.set_nice:
             return True
-        except OSError:
-            # Raising a priority needs privileges; lowering never does.
-            return False
+        if want is not None and not prio.can_set_nice(pid, min(want, entry.nice)):
+            if entry.set_nice is not None:
+                prio.renice(pid, entry.nice, only={entry.set_nice})
+                entry.set_nice = None
+            return want < 0  # failing to raise the game is not a problem
+        now = {entry.nice if entry.set_nice is None else entry.set_nice}
+        prio.renice(pid, entry.nice if want is None else want, only=now)
+        entry.set_nice = want
+        if want is not None:
+            state.nices.add(want)
+        return True
 
-    def _pin(self, proc, mask, role, background=False):
-        if not mask:
-            return
-        updated = set_affinity(proc.pid, mask)
-        if updated == 0:
-            # Most failures are a process that exited between the scan and the
-            # pin. Only complain about ones that are still alive, and only once.
-            if proc.pid in self._warned or _read_stat(proc.pid) is None:
-                return
-            self._warned.add(proc.pid)
-            self._log(f"cannot pin pid {proc.pid} ({proc.comm}); leaving it unconstrained")
-            return
-        if role != "test":
-            entry = self._state.pinned.get(proc.pid)
-            if background and self.cfg["favour_foreground"] and proc.nice < 5:
-                # A background game keeps its own cores but yields priority to
-                # the one actually being played.
-                if entry is not None and entry.nice is None:
-                    entry.nice = proc.nice
-                self._set_nice(proc.pid, 5)
-            elif not background and self.cfg["game_priority"] and proc.nice > -5:
-                # Best-effort raise for the game itself; unprivileged installs
-                # cannot go below 0, and there nothing is lost by trying.
-                if self._set_nice(proc.pid, -5) and entry is not None and entry.nice is None:
-                    entry.nice = proc.nice
-            return
-        if self.cfg["smart_ioprio"] or self.cfg["game_priority"]:
-            _set_ioprio(proc.pid, 3, 0)
-        if (self.cfg["smart_renice"] or self.cfg["game_priority"]) and proc.nice < 19:
-            self._set_nice(proc.pid, 19)
+    def _apply_units(self, procs, plans, needed):
+        """Boost without nice: weigh whole apps against the game's instead."""
+        state = self._state
+        wanted: set[str] = set()
+        if needed and state.mode == "boost" and self._trees:
+            if self._weights is None:
+                self._weights = prio.unit_weights_available()
+            if self._weights:
+                units = {pid: prio.app_unit(procs[pid].cgroup) for pid in plans}
+                games = {unit for pid, unit in units.items() if plans[pid].role == "game"}
+                wanted = set(units.values()) - games - {""}
+        for unit in [unit for unit in state.units if unit not in wanted]:
+            prio.set_unit_weight(unit, state.units.pop(unit))
+            self._save_state()
+        for unit in wanted - set(state.units):
+            before = prio.get_unit_weight(unit)
+            if before is None:
+                continue
+            state.units[unit] = before
+            self._save_state()
+            prio.set_unit_weight(unit, prio.YIELD_WEIGHT)
 
-    def _restore_missing(self, procs, desired):
-        for pid in list(self._state.pinned):
-            if pid in desired:
-                continue
-            entry = self._state.pinned.pop(pid)
-            proc = procs.get(pid)
-            if proc is not None and proc.starttime != entry.start:
-                continue
-            self._restore_entry(pid, entry)
-            self._dirty = True
-
-    def _restore_entry(self, pid, entry):
-        proc = None
-        try:
-            stat = _read_stat(pid)
-            if stat and stat[6] == entry.start:
-                proc = True
-        except Exception:
-            proc = None
-        if entry.nice is not None:
-            self._set_nice(pid, entry.nice)
-            entry.nice = None
-        if proc and entry.orig:
-            set_affinity(pid, entry.orig)
-
-    def _restore_all(self, reason=""):
-        self._restore_boost(reason)
-        if not self._state.pinned and not self._state.engaged_ticks:
-            return
-        count = len(self._state.pinned)
-        for pid, entry in list(self._state.pinned.items()):
-            self._restore_entry(pid, entry)
-        orphans = self._sweep_orphans()
-        self._state.pinned.clear()
-        self._state.roles.clear()
-        self._state.game_set = set()
-        self._state.engaged_ticks = 0
-        self._warned.clear()
-        self._dirty = True
-        message = f"released {count} processes"
-        if orphans:
-            message += f" and {orphans} inherited pin(s)"
-        if reason:
-            message += f" ({reason})"
-        self._log(message)
-
-    def _sweep_orphans(self) -> int:
-        """Unpin processes that inherited a CCD mask but were never recorded.
-
-        A child forked while its parent was pinned inherits the narrow mask. If it
-        is reaped or rescanned too late it never lands in the pinned table, so it
-        would otherwise stay on one CCD forever. Processes we deliberately leave
-        alone (desktop plumbing, unpinnable helpers) are skipped so the sweep can
-        never fight with an intentional decision.
-        """
-        if not self._state.engaged_ticks:
-            return 0
-        masks = (self.game_mask, self.test_mask)
-        full = set(self.topo.all_cpus)
-        exempt = set(self.cfg["protected"]) | set(self.cfg["floating"]) | set(self.cfg["unpinnable"])
-        my_uid = os.getuid()
-        swept = 0
-        for entry in os.scandir("/proc"):
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
-            if pid == os.getpid():
-                continue
-            try:
-                if os.stat(f"/proc/{pid}").st_uid != my_uid:
-                    continue
-                affinity = set(os.sched_getaffinity(pid))
-            except (OSError, PermissionError):
-                continue
-            if affinity not in masks:
-                continue
-            stat = _read_stat(pid)
-            if stat is None or stat[6] < self._state.engaged_ticks:
-                continue
-            if name_in(stat[0], exempt):
-                continue
-            set_affinity(pid, full)
-            swept += 1
-        return swept
-
-    # -- persistence ------------------------------------------------------- #
-
-    def _save_state(self):
-        payload = {
-            "version": 1,
-            "mode": self._state.mode,
-            "game_cpus": self.cfg["game_cpus"],
-            "test_cpus": self.cfg["test_cpus"],
-            "entries": {
-                str(pid): {"start": entry.start, "orig": entry.orig, "role": entry.role}
-                for pid, entry in self._state.pinned.items()
-            },
-        }
-        try:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            _atomic_write(STATE_PATH, json.dumps(payload))
-        except OSError as exc:
-            self._log(f"could not save state: {exc}")
-
-    def _restore_stale(self):
-        try:
-            with open(STATE_PATH, "r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-        except (OSError, ValueError):
-            return
-        entries = payload.get("entries") or {}
-        if not entries:
-            return
-        restored = 0
-        for pid_text, entry in entries.items():
-            try:
-                pid = int(pid_text)
-                start = int(entry["start"])
-                orig = [int(cpu) for cpu in entry["orig"]]
-            except (ValueError, KeyError, TypeError):
-                continue
-            stat = _read_stat(pid)
-            if stat is None or stat[6] != start:
-                continue
-            set_affinity(pid, orig)
-            restored += 1
-        if restored:
-            self._log(f"recovered {restored} pinned processes from a previous session")
+    def _release_all(self, reason=""):
+        state = self._state
+        count = len(state.touched)
+        for pid, entry in state.touched.items():
+            undo(pid, entry, state.masks)
+        for unit, weight in state.units.items():
+            prio.set_unit_weight(unit, weight)
+        count += sweep_children(self.topo.all_cpus, state.masks, state.nices, state.since)
+        had = bool(count or state.units)
+        state.touched.clear()
+        state.units.clear()
+        state.manual.clear()
+        state.masks.clear()
+        state.nices.clear()
+        state.since = 0
+        self._roles = {}
+        self._refused.clear()
         try:
             STATE_PATH.unlink()
         except OSError:
             pass
+        if had:
+            self._log(f"put {processes(count)} back to normal" + (f" ({reason})" if reason else ""))
+
+    # -- persistence ------------------------------------------------------- #
+
+    def _save_state(self):
+        state = self._state
+        payload = {
+            "version": 2,
+            "boot": _boot_id(),
+            "since": state.since,
+            "masks": [sorted(mask) for mask in state.masks],
+            "nices": sorted(state.nices),
+            "units": state.units,
+            "entries": {pid: entry.to_json() for pid, entry in state.touched.items()},
+        }
+        try:
+            STATE_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _atomic_write(STATE_PATH, json.dumps(payload))
+        except OSError as exc:
+            self._log(f"could not save state: {exc}")
 
     # -- output ------------------------------------------------------------ #
 
     def _log(self, line):
-        stamp = time.strftime("%H:%M:%S")
-        text = f"[{stamp}] {line}"
+        text = f"[{time.strftime('%H:%M:%S')}] {line}"
         self._state.logs.append(text)
         del self._state.logs[:-400]
+        self._call(self.on_log, text)
+
+    @staticmethod
+    def _call(callback, value):
         try:
-            self.on_log(text)
-        except Exception:
+            callback(value)
+        except Exception:  # a broken listener must not stop the engine
             pass
 
+    def _announce(self, plans):
+        """One line when a mode engages, not one per process and poll."""
+        if self._announced or self._state.mode == "off":
+            return
+        roles = [plan.role for plan in plans.values()]
+        if self._state.mode == "boost":
+            if not self._trees:
+                return
+            how = "lowest priority"
+            if any(e.role == "yield" and e.set_nice is None and e.nice < ALL_NICE
+                   for e in self._state.touched.values()):
+                how = ("reduced app weight" if self._state.units
+                       else "idle disk priority only; see README, \"Priorities\"")
+            self._log(f"boost: {processes(roles.count('yield'))} yielding to the game ({how})")
+        else:
+            self._log(f"split: {processes(roles.count('game'))} on {self.cfg['game_cpus']}, "
+                      f"{roles.count('test')} on {self.cfg['test_cpus']}")
+        self._announced = True
+
+    def _log_slices(self, slices):
+        """One line when the per-game core layout changes, not every tick."""
+        signature = tuple((root, slices[i]) for i, (root, _tree) in enumerate(self._trees))
+        if signature == self._slice_sig:
+            return
+        self._slice_sig = signature
+        names = self._detector.names()
+        parts = [f"{names.get(root, root)} ({'background' if index else 'foreground'}) "
+                 f"-> {format_cpulist(slices[index])}"
+                 for index, (root, _tree) in enumerate(self._trees)]
+        self._log(f"{len(parts)} games share the game side: " + "; ".join(parts))
+
     def _build_snapshot(self, procs):
-        state = self._state
-        my_uid = os.getuid()
-        counts = {"game": 0, "test": 0, "other": 0, "pinned": len(state.pinned)}
+        state, uid = self._state, os.getuid()
+        counts = {"game": 0, "test": 0, "yield": 0, "other": 0, "pinned": 0}
+        counts["pinned"] = sum(entry.mask is not None for entry in state.touched.values())
         rows = []
         for pid, proc in procs.items():
-            role = state.roles.get(pid, "other")
-            counts[role] = counts.get(role, 0) + 1
+            role = self._roles.get(pid, "other")
+            counts[role] += 1
             rows.append({
                 "pid": pid,
                 "name": proc.comm,
@@ -1461,170 +1487,122 @@ class Engine:
                 "affinity": format_cpulist(proc.affinity) if proc.affinity else "?",
                 "scope": _short_scope(proc.cgroup),
                 "threads": proc.threads,
-                "own": proc.uid == my_uid,
+                "own": proc.uid == uid,
+                "key": detect.program_key(proc),
             })
-        rows.sort(key=lambda row: row["pid"])
         game = state.game
         return {
             "mode": state.mode,
             "auto": bool(self.cfg["auto_enable"]),
             "auto_mode": self.cfg["auto_mode"],
             "game": None if game is None else {
-                "pid": game.pid,
-                "name": game.name,
-                "reason": game.reason,
+                "pid": game.pid, "name": game.name, "reason": game.reason,
             },
             "games": self._game_names(),
             "game_cpus": self.cfg["game_cpus"],
             "test_cpus": self.cfg["test_cpus"],
             "all_cpus": format_cpulist(self.topo.all_cpus),
-            "ccds": [format_cpulist(group) for group in self.topo.ccds],
+            "guard": self._guarding,
             "counts": counts,
             "procs": rows,
             "logs": list(state.logs[-200:]),
         }
 
     def _game_names(self):
-        """Display names of every game currently on the game side."""
+        """Display names of every running game, the played one first."""
         game = self._state.game
         if game is None:
             return []
-        names = [game.name]
-        known = self._detector.names() if hasattr(self, "_detector") else {}
-        for pid in getattr(game, "extra_roots", ()):
-            name = known.get(pid)
-            if name and name not in names:
-                names.append(name)
-        return names
+        known = self._detector.names()
+        names = [game.name, *(known.get(pid) for pid in game.extra_roots)]
+        return list(dict.fromkeys(name for name in names if name))
 
-    def _emit_snapshot(self, procs=None):
-        if procs is None:
-            procs = {}
-        snapshot = self._build_snapshot(procs)
-        self._last_snapshot = snapshot
-        try:
-            self.on_snapshot(snapshot)
-        except Exception:
-            pass
+    def _emit_snapshot(self, procs):
+        self._last_snapshot = self._build_snapshot(procs)
+        self._call(self.on_snapshot, self._last_snapshot)
 
 
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
 
+def processes(count: int) -> str:
+    return "1 process" if count == 1 else f"{count} processes"
+
+
 def _boot_ticks() -> int:
     """Current boot-relative tick count, in the same units as /proc stat field 22."""
     try:
-        with open("/proc/uptime", "r", encoding="utf-8") as handle:
-            uptime = float(handle.read().split()[0])
-        return int(uptime * CLOCK_TICKS)
-    except (OSError, ValueError, IndexError):
+        return int(float(_read_text("/proc/uptime").split()[0]) * CLOCK_TICKS)
+    except (ValueError, IndexError):
         return 0
 
 
 def _short_scope(cgroup: str) -> str:
-    if not cgroup:
-        return ""
-    parts = [p for p in cgroup.split("/") if p]
+    parts = [part for part in cgroup.split("/") if part]
     for part in reversed(parts):
-        if part.endswith(".scope") or part.endswith(".service"):
+        if part.endswith((".scope", ".service")):
             return part
     return parts[-1] if parts else ""
 
 
-def _install_root(path: str) -> str:
-    """Best-effort install directory for a game executable."""
-    if not path:
-        return ""
-    match = re.search(r"(.*?/steamapps/common/[^/]+)", path)
-    if match:
-        return match.group(1)
-    match = re.search(r"(.*?/compatdata/\d+/pfx)", path)
-    if match:
-        return match.group(1)
-    return ""
-
-
-def _set_ioprio(pid: int, ioprio_class: int, data: int):
-    """Best-effort IOPRIO_CLASS_IDLE (3). Reversible; ignored if unsupported."""
-    try:
-        import ctypes
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        SYS_ioprio_set = 251  # x86_64
-        libc.syscall(SYS_ioprio_set, 1, pid, (ioprio_class << 13) | data)
-    except Exception:
-        pass
+_WRAPPER_MARK = "# Generated by CoreSplit"
 
 
 def testcpus_script(cfg: Config, topo: Topology) -> str:
     cpus = cfg["test_cpus"]
-    cores = topo.core_count(parse_cpulist(cpus)) or 1
-    template = """#!/usr/bin/env bash
-# Generated by CoreSplit: run CPU-heavy work on the test CCD at low priority.
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-__N__}"
-export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-__N__}"
-export GOMAXPROCS="${GOMAXPROCS:-__N__}"
-export MAKEFLAGS="${MAKEFLAGS:--j__N__}"
-exec taskset -c __CPUS__ ionice -c 3 nice -n 19 "$@"
+    jobs = len(parse_cpulist(cpus)) or 1
+    return f"""#!/usr/bin/env bash
+{_WRAPPER_MARK}: run CPU-heavy work on the background cores at low priority.
+export CARGO_BUILD_JOBS="${{CARGO_BUILD_JOBS:-{jobs}}}"
+export RAYON_NUM_THREADS="${{RAYON_NUM_THREADS:-{jobs}}}"
+export GOMAXPROCS="${{GOMAXPROCS:-{jobs}}}"
+export MAKEFLAGS="${{MAKEFLAGS:--j{jobs}}}"
+if [ $# -eq 0 ]; then echo "usage: testcpus <command> [args...]" >&2; exit 2; fi
+exec taskset -c {cpus} ionice -c 3 nice -n 19 "$@"
 """
-    return template.replace("__N__", str(cores)).replace("__CPUS__", cpus)
+
+
+def testcpus_path() -> Path:
+    return HOME / ".local/bin/testcpus"
+
+
+def write_testcpus(cfg: Config, topo: Topology, only_existing=False) -> bool:
+    """Write the wrapper; with `only_existing`, just refresh one of ours."""
+    path = testcpus_path()
+    if only_existing:
+        try:
+            if _WRAPPER_MARK not in path.read_text(encoding="utf-8"):
+                return False
+        except (OSError, UnicodeDecodeError):
+            return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(testcpus_script(cfg, topo), encoding="utf-8")
+    path.chmod(0o755)
+    return True
 
 
 def steam_launch_option(cfg: Config) -> str:
-    return f"taskset -c {cfg['game_cpus']} gamemoderun %command%"
+    # A launch option naming a program that is not there stops the game from
+    # starting at all.
+    gamemode = "gamemoderun " if shutil.which("gamemoderun") else ""
+    return f"taskset -c {cfg['game_cpus']} {gamemode}%command%"
 
 
-def run_test_load(cfg: Config, topo: Topology, seconds: int = 10):
-    """Spawn busy loops on the test CPUs, then kill them. Blocking."""
-    cpus = cfg["test_cpus"]
-    cores = topo.core_count(parse_cpulist(cpus)) or 1
+def run_test_load(cfg: Config, topo: Topology, seconds: float = 10) -> int:
+    """Keep every background core busy for a moment. Blocking."""
+    cpus = parse_cpulist(cfg["test_cpus"])
     procs = []
     try:
-        for _ in range(cores):
-            procs.append(subprocess.Popen(
-                ["taskset", "-c", cpus, "bash", "-c", "while :; do :; done"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            ))
+        for _ in range(topo.core_count(cpus) or 1):
+            proc = subprocess.Popen(["sh", "-c", "while :; do :; done"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            procs.append(proc)
+            os.sched_setaffinity(proc.pid, cpus)
         time.sleep(seconds)
     finally:
         for proc in procs:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            proc.kill()
         for proc in procs:
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            proc.wait()
     return len(procs)
-
-
-def reset_standalone() -> int:
-    """Restore every pin recorded in state.json without a running engine."""
-    try:
-        with open(STATE_PATH, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, ValueError):
-        return 0
-    restored = 0
-    for pid_text, entry in (payload.get("entries") or {}).items():
-        try:
-            pid = int(pid_text)
-            start = int(entry["start"])
-            orig = [int(cpu) for cpu in entry["orig"]]
-        except (ValueError, KeyError, TypeError):
-            continue
-        stat = _read_stat(pid)
-        if stat is None or stat[6] != start:
-            continue
-        set_affinity(pid, orig)
-        restored += 1
-    try:
-        STATE_PATH.unlink()
-    except OSError:
-        pass
-    return restored
