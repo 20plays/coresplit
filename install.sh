@@ -16,6 +16,7 @@ LAUNCHER="$HOME/.local/bin/coresplit"
 WRAPPER="$HOME/.local/bin/testcpus"
 MENU_ENTRY="$DATA_HOME/applications/coresplit.desktop"
 ICON="$DATA_HOME/icons/hicolor/scalable/apps/coresplit.svg"
+PACE_LAYER="$DATA_HOME/vulkan/implicit_layer.d/coresplit_pace.json"
 
 say() { printf '  %s\n' "$*"; }
 
@@ -42,8 +43,9 @@ stop_running() {
 
 # Only what this script put there, so nothing else can get caught up in it.
 remove_app_files() {
-    rm -f "$APP_DIR"/*.py "$APP_DIR"/assets/*.svg "$APP_DIR"/assets/fonts/{*.ttf,OFL.txt} "$APP_DIR"/__pycache__/*.pyc
-    rmdir "$APP_DIR/assets/fonts" "$APP_DIR/assets" "$APP_DIR/__pycache__" "$APP_DIR" 2>/dev/null || true
+    rm -f "$APP_DIR"/*.py "$APP_DIR"/assets/*.svg "$APP_DIR"/assets/fonts/{*.ttf,OFL.txt} "$APP_DIR"/__pycache__/*.pyc \
+        "$APP_DIR"/pace/*.c "$APP_DIR/libcoresplit_pace.so"
+    rmdir "$APP_DIR/pace" "$APP_DIR/assets/fonts" "$APP_DIR/assets" "$APP_DIR/__pycache__" "$APP_DIR" 2>/dev/null || true
 }
 
 uninstall() {
@@ -51,6 +53,7 @@ uninstall() {
     stop_running
     if [ -x "$LAUNCHER" ]; then
         "$LAUNCHER" reset >/dev/null 2>&1 || true
+        "$LAUNCHER" pace remove >/dev/null 2>&1 || true
     fi
     remove_app_files
     if [ -f "$VENV_DIR/pyvenv.cfg" ]; then
@@ -98,8 +101,9 @@ stop_running
 
 # Clear out the old version first, so files dropped in an update do not linger.
 remove_app_files
-mkdir -p "$APP_DIR/assets/fonts" "$(dirname "$LAUNCHER")" "$(dirname "$MENU_ENTRY")" "$(dirname "$ICON")"
+mkdir -p "$APP_DIR/assets/fonts" "$APP_DIR/pace" "$(dirname "$LAUNCHER")" "$(dirname "$MENU_ENTRY")" "$(dirname "$ICON")"
 install -m 0644 "$SRC_DIR"/*.py "$APP_DIR/"
+install -m 0644 "$SRC_DIR"/pace/*.c "$APP_DIR/pace/"
 install -m 0644 "$SRC_DIR"/assets/*.svg "$APP_DIR/assets/"
 install -m 0644 "$SRC_DIR"/assets/fonts/{*.ttf,OFL.txt} "$APP_DIR/assets/fonts/"
 install -m 0644 "$SRC_DIR/assets/coresplit.svg" "$ICON"
@@ -129,6 +133,15 @@ StartupWMClass=coresplit
 DESKTOP
 update-desktop-database "$(dirname "$MENU_ENTRY")" 2>/dev/null || true
 say "Menu entry:  $MENU_ENTRY"
+
+# Frame pacing is optional; whoever set it up gets the new version of it too.
+if [ -f "$PACE_LAYER" ]; then
+    if "$LAUNCHER" pace setup >/dev/null; then
+        say "Frame pacing: rebuilt"
+    else
+        say "Frame pacing is off until this works: coresplit pace setup"
+    fi
+fi
 
 echo
 case ":$PATH:" in

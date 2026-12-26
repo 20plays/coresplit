@@ -1,0 +1,13 @@
+#version 450
+// Pure busywork whose length the push constant sets. Rebuild probe.spv.h with:
+//   glslc -O --target-env=vulkan1.1 -mfmt=num tests/pace/probe.comp -o tests/pace/probe.spv.h
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Data { uint data[]; };
+layout(push_constant) uniform Push { uint rounds; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint x = data[i];
+    for (uint r = 0; r < rounds; r++)
+        x = x * 1664525u + 1013904223u + (x >> 7);
+    data[i] = x;
+}

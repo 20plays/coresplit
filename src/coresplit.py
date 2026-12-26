@@ -14,6 +14,8 @@ Usage:
     coresplit reset               put every process back to normal, even if
                                   CoreSplit itself died
     coresplit show | hide | quit  control the running window
+    coresplit pace ...            let AI use the graphics card only between a
+                                  game's frames (see: coresplit pace help)
 
     coresplit --help | --version
 """
@@ -361,6 +363,10 @@ def print_games(config) -> int:
 
 
 def main(argv) -> int:
+    if argv[1:2] == ["pace"]:
+        import pacing
+        return pacing.main(argv[2:])  # what follows may be another program's options
+
     flags = {arg for arg in argv[1:] if arg.startswith("-")}
     args = [arg for arg in argv[1:] if not arg.startswith("-")]
     command = args[0].lower() if args else ""

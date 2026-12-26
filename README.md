@@ -80,6 +80,7 @@ coresplit hard|smart|boost|off  # switch mode
 coresplit focusguard on|off     # toggle the focus guard
 coresplit status                # what is it doing right now (--json for scripts)
 coresplit detect                # which games does it see
+coresplit pace                  # share the graphics card with AI, see below
 coresplit reset                 # put everything back, even if the app died
 coresplit quit                  # put everything back and close
 ```
@@ -89,6 +90,43 @@ coresplit quit                  # put everything back and close
 Settings has two more tools: a launch option for Steam that puts a game on its
 cores before it even starts, and `testcpus`, which runs any command on the other
 side (`testcpus cargo test`).
+
+## AI on the same graphics card (experimental)
+
+Splitting the CPU doesn't help when a game and a local AI want the same graphics
+card. Frame pacing does: the AI computes only in the gaps between the game's
+frames. At 60 fps a frame has 16.7 ms. If the game needs 10, the AI can work in
+the rest, and it waits as soon as the next frame is due.
+
+```bash
+coresplit pace setup                               # once; needs gcc and the Vulkan headers
+coresplit pace run llama-server -m model.gguf ...  # start the AI
+```
+
+Give the game this launch option in Steam, and **limit its frame rate** to
+something it holds easily. Without a limit most games use the whole card and
+there are no gaps:
+
+```
+CORESPLIT_PACE=1 %command%
+```
+
+`coresplit pace` shows what is happening, `coresplit pace off` and `on` switch it
+while both are running, and `coresplit pace test` compares your frame times and
+the AI's speed with and without it.
+
+- It needs the **Vulkan** build of llama.cpp. ROCm and CUDA builds aren't
+  affected by it. RustingStrata's Vulkan build works, but sends whole steps that
+  can't be interrupted, so it mostly gets the minimum share.
+- The game has to use Vulkan, as everything under Proton does, and be 64-bit.
+- Work already running on the card can't be interrupted. If `coresplit pace`
+  reports many late pieces, try `GGML_VK_MAX_NODES_PER_SUBMIT=2` in front of the
+  command and `-ub 128` for llama.cpp.
+- When there are no gaps the AI still gets 5% of the time, so it slows down but
+  doesn't stop. `CORESPLIT_PACE_SHARE=0` in front of the command turns that off.
+- It is a Vulkan layer inside the game, like MangoHud. It changes nothing the
+  game draws, but don't use it with anti-cheat you wouldn't trust with MangoHud.
+- So far it has been tested with Mesa's software driver, not on real cards.
 
 ## Priorities
 
@@ -148,6 +186,7 @@ The tests pin a few processes of their own, never yours.
 | `src/guard.py`, `src/vela.py` | focus guard for KDE and for Vela |
 | `src/ui.py`, `src/theme.py` | window and tray |
 | `src/stage.py` | the live core bars and the divider |
+| `src/pacing.py`, `src/pace/` | frame pacing: the commands and the Vulkan layer |
 | `src/coresplit.py` | command line, control socket, startup |
 
 ## License
